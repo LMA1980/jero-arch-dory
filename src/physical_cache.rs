@@ -19,6 +19,8 @@ use jero_kernels_rvv::{
     QuantizedActQ8, QuantizedActQ8View, RepackedWeight, gemm_repacked_f32, gemm_repacked_rows,
     precompute_rope_inv_freq,
 };
+#[cfg(not(miri))]
+use rayon::prelude::*;
 
 use crate::quant;
 use crate::recipe::{DoryRecipe, DorySubLayerKind, f16_bits_to_f32_finite};
@@ -350,6 +352,36 @@ pub struct DoryCachedWeight {
     blocks: Vec<RawAligned128>,
 }
 
+#[cfg(all(feature = "with-kernels", not(miri)))]
+#[derive(Clone, Copy)]
+struct SyncOutPtr {
+    ptr: *mut f32,
+    len: usize,
+}
+
+#[cfg(all(feature = "with-kernels", not(miri)))]
+// SAFETY: Workers write strictly disjoint column ranges `[start..end)` inside `[m, rows]`.
+unsafe impl Send for SyncOutPtr {}
+#[cfg(all(feature = "with-kernels", not(miri)))]
+// SAFETY: No two chunk tasks overlap in column index `start..end`.
+unsafe impl Sync for SyncOutPtr {}
+
+#[cfg(all(feature = "with-kernels", not(miri)))]
+impl SyncOutPtr {
+    /// # Safety
+    ///
+    /// Caller must ensure `start..start + src.len()` is disjoint across parallel chunks and
+    /// `dst_off + src.len() <= self.len`.
+    #[inline]
+    unsafe fn write_row(self, row_m: usize, rows: usize, start: usize, src: &[f32]) {
+        let dst_off = row_m * rows + start;
+        debug_assert!(dst_off + src.len() <= self.len);
+        // SAFETY: Verified non-overlapping column range within `[m, rows]`.
+        let dst = unsafe { core::slice::from_raw_parts_mut(self.ptr.add(dst_off), src.len()) };
+        dst.copy_from_slice(src);
+    }
+}
+
 impl DoryCachedWeight {
     /// Repacks a 2D weight tensor view with expected `(expected_rows, expected_cols)` into a
     /// `128-byte`-aligned matrix cache entry.
@@ -662,7 +694,59 @@ impl DoryCachedWeight {
         output: &mut [f32],
         act: &QuantizedActQ8,
     ) -> Result<(), K3Error> {
-        gemm_repacked_rows(output, &self.inner, act, 0..self.inner.rows())
+        #[cfg(not(miri))]
+        let m = act.m();
+        let rows = self.inner.rows();
+        #[cfg(not(miri))]
+        if rows >= 32 && m >= 1 && output.len() == m.saturating_mul(rows) {
+            let workers = quant::effective_worker_count(None);
+            if workers > 1 {
+                let chunk_rows = quant::aligned_partition_rows(rows, workers * 2);
+                if chunk_rows < rows {
+                    if m == 1 {
+                        return output.par_chunks_mut(chunk_rows).enumerate().try_for_each(
+                            |(chunk_idx, out_chunk)| {
+                                let start = chunk_idx * chunk_rows;
+                                gemm_repacked_rows(
+                                    out_chunk,
+                                    &self.inner,
+                                    act,
+                                    start..start + out_chunk.len(),
+                                )
+                            },
+                        );
+                    }
+                    let out_ptr = SyncOutPtr {
+                        ptr: output.as_mut_ptr(),
+                        len: output.len(),
+                    };
+                    let n_chunks = rows.div_ceil(chunk_rows);
+                    return (0..n_chunks).into_par_iter().try_for_each_init(
+                        || vec![0.0_f32; m * chunk_rows],
+                        |tmp, chunk_idx| -> Result<(), K3Error> {
+                            let start = chunk_idx * chunk_rows;
+                            let end = (start + chunk_rows).min(rows);
+                            let sub_n = end - start;
+                            let sub_out = &mut tmp[..m * sub_n];
+                            gemm_repacked_rows(sub_out, &self.inner, act, start..end)?;
+                            for row_m in 0..m {
+                                // SAFETY: `[start..end)` is disjoint across `chunk_idx` tasks.
+                                unsafe {
+                                    out_ptr.write_row(
+                                        row_m,
+                                        rows,
+                                        start,
+                                        &sub_out[row_m * sub_n..(row_m + 1) * sub_n],
+                                    );
+                                }
+                            }
+                            Ok(())
+                        },
+                    );
+                }
+            }
+        }
+        gemm_repacked_rows(output, &self.inner, act, 0..rows)
     }
 
     /// Evaluates batched multi-token GEMM (`[M, cols] x [rows, cols]^T -> [M, rows]`) from a
@@ -1301,12 +1385,30 @@ impl DoryPhysicalCache {
         }
 
         let n_physical = recipe.physical_layer_count();
-        let mut sublayers = Vec::with_capacity(n_physical as usize);
-        for p in 0..n_physical {
-            sublayers.push(DoryPhysicalSubLayer::extract(recipe, p, weights)?);
-        }
+        #[cfg(not(miri))]
+        let sublayers = if n_physical >= 4 && rayon::current_num_threads() > 1 {
+            (0..n_physical)
+                .into_par_iter()
+                .map(|p| DoryPhysicalSubLayer::extract(recipe, p, weights))
+                .collect::<Result<Vec<_>, K3Error>>()?
+        } else {
+            let mut v = Vec::with_capacity(n_physical as usize);
+            for p in 0..n_physical {
+                v.push(DoryPhysicalSubLayer::extract(recipe, p, weights)?);
+            }
+            v
+        };
+        #[cfg(miri)]
+        let sublayers = {
+            let mut v = Vec::with_capacity(n_physical as usize);
+            for p in 0..n_physical {
+                v.push(DoryPhysicalSubLayer::extract(recipe, p, weights)?);
+            }
+            v
+        };
 
         let hidden_dim = (recipe.hidden_dim as usize).max(2);
+        quant::warmup_f16_lut();
         let has_output_weight = weights.contains_tensor("output.weight");
         let output_scale = if weights.contains_tensor("output_scale.weight") {
             let vocab_rows = if has_output_weight {
