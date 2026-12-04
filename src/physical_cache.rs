@@ -885,6 +885,8 @@ pub enum DoryPhysicalSubLayer {
         sqk: AlignedF32Vec,
         /// Pre-decoded `128-byte`-aligned eigen-rate residual vector (`blk.{p}.residual_alpha.weight`).
         attn_alpha: AlignedF32Vec,
+        /// Multiplier applied to `attn_alpha` (`alpha_init / init_std` when explicit, `1.0` when default-filled).
+        alpha_scale: f32,
         /// Pre-decoded `128-byte`-aligned sigmoid gate scale vector (`blk.{p}.attn_gate_scale.weight`).
         attn_gate: AlignedF32Vec,
     },
@@ -902,6 +904,8 @@ pub enum DoryPhysicalSubLayer {
         suv: AlignedF32Vec,
         /// Pre-decoded `128-byte`-aligned eigen-rate residual vector (`blk.{p}.residual_alpha.weight`).
         mlp_alpha: AlignedF32Vec,
+        /// Multiplier applied to `mlp_alpha` (`alpha_init / init_std` when explicit, `1.0` when default-filled).
+        alpha_scale: f32,
         /// Pre-decoded `128-byte`-aligned gate scale vector (`blk.{p}.ffn_gate_scale.weight`).
         mlp_gate: AlignedF32Vec,
     },
@@ -938,9 +942,15 @@ impl DoryPhysicalSubLayer {
         weights: &dyn ModelWeights,
     ) -> Result<Self, K3Error> {
         let hidden_dim = (recipe.hidden_dim as usize).max(2);
+        let alpha_name = format!("blk.{physical_idx}.residual_alpha.weight");
+        let alpha_scale = if weights.contains_tensor(&alpha_name) {
+            recipe.alpha_init / recipe.init_std.max(1e-6)
+        } else {
+            1.0_f32
+        };
         let attn_alpha = AlignedF32Vec::decode_tensor_or_default(
             weights,
-            &format!("blk.{physical_idx}.residual_alpha.weight"),
+            &alpha_name,
             hidden_dim,
             recipe.alpha_init,
         )?;
@@ -1004,6 +1014,7 @@ impl DoryPhysicalSubLayer {
             wo,
             sqk,
             attn_alpha,
+            alpha_scale,
             attn_gate,
         })
     }
@@ -1018,9 +1029,15 @@ impl DoryPhysicalSubLayer {
         weights: &dyn ModelWeights,
     ) -> Result<Self, K3Error> {
         let hidden_dim = (recipe.hidden_dim as usize).max(2);
+        let alpha_name = format!("blk.{physical_idx}.residual_alpha.weight");
+        let alpha_scale = if weights.contains_tensor(&alpha_name) {
+            recipe.alpha_init / recipe.init_std.max(1e-6)
+        } else {
+            1.0_f32
+        };
         let mlp_alpha = AlignedF32Vec::decode_tensor_or_default(
             weights,
-            &format!("blk.{physical_idx}.residual_alpha.weight"),
+            &alpha_name,
             hidden_dim,
             recipe.alpha_init,
         )?;
@@ -1066,6 +1083,7 @@ impl DoryPhysicalSubLayer {
             wdown,
             suv,
             mlp_alpha,
+            alpha_scale,
             mlp_gate,
         })
     }
@@ -1084,6 +1102,14 @@ impl DoryPhysicalSubLayer {
         match self {
             Self::Attention { attn_alpha, .. } => attn_alpha,
             Self::Mlp { mlp_alpha, .. } => mlp_alpha,
+        }
+    }
+
+    /// Multiplier applied to [`Self::residual_alpha`] (`alpha_init / init_std` when explicit, `1.0` for default fallback).
+    #[must_use]
+    pub(crate) const fn residual_alpha_scale(&self) -> f32 {
+        match self {
+            Self::Attention { alpha_scale, .. } | Self::Mlp { alpha_scale, .. } => *alpha_scale,
         }
     }
 
