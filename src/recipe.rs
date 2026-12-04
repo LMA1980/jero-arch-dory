@@ -1,7 +1,10 @@
 //! NVIDIA Nemotron-Labs Dory1.0 looped latent-recurrent nGPT recipe (`dory`).
 
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+
+#[cfg(not(miri))]
+use rayon::prelude::*;
 
 use jero_core::{
     ArchRecipe, ExecutionContext, GgufFile, GgufValue, K3Error, KvCacheView, KvGeometry,
@@ -488,6 +491,13 @@ impl DoryRecipe {
     /// # Errors
     /// Returns [`K3Error::CapabilityMismatch`] if `val` is empty or neither a string nor a
     /// non-negative integer.
+    /// Parses `dory.rope.profile` from GGUF metadata (`String`, `Uint32`, `Int32`, or integer `Array`),
+    /// returning a canonical profile identifier (`"dual_theta"`, `"neox"`, `"profile_{n}"`,
+    /// `"profile_array:..."`, etc.).
+    ///
+    /// # Errors
+    /// Returns [`K3Error::CapabilityMismatch`] if `val` is empty or neither a string,
+    /// non-negative integer, nor non-empty non-negative integer array.
     pub fn parse_rope_profile(val: &GgufValue<'_>) -> Result<Cow<'static, str>, K3Error> {
         if let Some(s) = val.as_str() {
             let trimmed = s.trim();
@@ -502,10 +512,42 @@ impl DoryRecipe {
         if let Some(u) = val.as_u32() {
             return Ok(Cow::Owned(format!("profile_{u}")));
         }
+        if let Some(arr) = val.as_usize_array() {
+            if arr.is_empty() {
+                return Err(K3Error::CapabilityMismatch {
+                    architecture: "dory".to_owned(),
+                    reason: "dory.rope.profile integer array must not be empty".to_owned(),
+                });
+            }
+            let joined = arr
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            return Ok(Cow::Owned(format!("profile_array:{joined}")));
+        }
         Err(K3Error::CapabilityMismatch {
             architecture: "dory".to_owned(),
-            reason: "dory.rope.profile must be a string or non-negative integer".to_owned(),
+            reason: "dory.rope.profile must be a string, non-negative integer, or integer array"
+                .to_owned(),
         })
+    }
+
+    /// Returns `true` when physical sub-layer `physical_idx` should use local SWA `RoPE` base
+    /// (`rope_theta_swa`) rather than global full-context `RoPE` base (`rope_theta_full`).
+    #[must_use]
+    pub fn sublayer_uses_swa_rope(&self, physical_idx: u32, kind: DorySubLayerKind) -> bool {
+        if let Some(rest) = self.rope_profile.strip_prefix("profile_array:")
+            && let Some(raw_code) = rest.split(',').nth(physical_idx as usize)
+            && let Ok(code) = raw_code.trim().parse::<u32>()
+        {
+            return match code {
+                1 => false,
+                2 => true,
+                _ => kind != DorySubLayerKind::FullAttention,
+            };
+        }
+        kind != DorySubLayerKind::FullAttention
     }
 
     /// Hydrates a [`DoryRecipe`] from parsed [`ModelMetadata`].
@@ -513,6 +555,10 @@ impl DoryRecipe {
     /// # Errors
     /// Returns [`K3Error::CapabilityMismatch`] if the metadata architecture is not `"dory"` or if
     /// hyperparameters / `dory.layer_pattern` are malformed.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "hydrates Dory metadata fields and applies dimension-dependent fallback defaults"
+    )]
     pub fn from_metadata(metadata: &ModelMetadata) -> Result<Self, K3Error> {
         if metadata.architecture() != "dory" {
             return Err(K3Error::CapabilityMismatch {
@@ -525,6 +571,7 @@ impl DoryRecipe {
         }
 
         let mut recipe = Self::new();
+        let mut explicit_gate_init: Option<f32> = None;
         if let Some(dory) = metadata.dory() {
             recipe.n_input_layers = dory.input_layer_count();
             recipe.n_recurrent_layers = dory.recurrent_layer_count();
@@ -543,7 +590,10 @@ impl DoryRecipe {
             recipe.rope_theta_swa = dory.rope_freq_base_2();
             recipe.init_std = dory.init_std();
             recipe.alpha_init = dory.alpha_init();
-            recipe.gate_init = dory.gate_init();
+            let g_init = dory.gate_init();
+            if g_init.is_finite() && g_init > 0.0 {
+                explicit_gate_init = Some(g_init);
+            }
         }
 
         if let Ok(dim) = u32::try_from(metadata.embedding_dim())
@@ -551,6 +601,12 @@ impl DoryRecipe {
         {
             recipe.hidden_dim = dim;
         }
+        recipe.gate_init = explicit_gate_init.unwrap_or_else(|| {
+            #[expect(clippy::cast_precision_loss, reason = "hidden_dim fits cleanly in f32")]
+            {
+                (recipe.hidden_dim as f32).sqrt().max(1.0)
+            }
+        });
         if let Some(ffn) = metadata
             .feed_forward_length()
             .and_then(|v| u32::try_from(v).ok())
@@ -1133,9 +1189,8 @@ impl DoryRecipe {
         if weights.tensor_count() == 0 {
             return Ok(None);
         }
-        Ok(Some(ResolvedCache::Owned(Box::new(
-            DoryPhysicalCache::build(self, weights)?,
-        ))))
+        let shared = get_or_build_global_dory_cache(self, weights)?;
+        Ok(Some(ResolvedCache::Shared(shared)))
     }
 
     fn prefill_step_inner(
@@ -1250,14 +1305,20 @@ impl DoryRecipe {
                 workers,
             )?;
             arena.run_scoped(|scope| {
-                let q8_0_bytes = quant::q8_0_scratch_bytes(hidden_dim);
-                let act_q8_0 = if q8_0_bytes > 0 {
-                    scope.alloc_u8(q8_0_bytes)?
+                let m1_bytes = quant::m1_act_scratch_bytes(hidden_dim);
+                let act_scratch = if m1_bytes > 0 {
+                    scope.alloc_u8(m1_bytes)?
                 } else {
                     &mut []
                 };
                 populate_dory_logits_with_scratch(
-                    self, state.cur, logits_buf, weights, cache_ref, act_q8_0, workers,
+                    self,
+                    state.cur,
+                    logits_buf,
+                    weights,
+                    cache_ref,
+                    act_scratch,
+                    workers,
                 )
             })
         })?;
@@ -1863,7 +1924,7 @@ fn dory_decode_scratch_layout(
         ],
         "mlp decode scratch byte overflow",
     )?;
-    let lm_bytes = align_scratch_slot_bytes(quant::q8_0_scratch_bytes(hidden_dim))?;
+    let lm_bytes = align_scratch_slot_bytes(quant::m1_act_scratch_bytes(hidden_dim))?;
     let per_layer_max = attn_layer_bytes.max(mlp_layer_bytes);
 
     let total_bytes = if hidden_dim <= STACK_CUR_HIDDEN_MAX && half_head_dim <= STACK_ROPE_HALF_MAX
@@ -2093,21 +2154,164 @@ fn l2_normalize_rows_in_place(matrix: &mut [f32], row_width: usize, eps: f32) {
     if row_width == 0 {
         return;
     }
+    #[cfg(not(miri))]
+    if matrix.len() >= row_width.saturating_mul(8) && rayon::current_num_threads() > 1 {
+        matrix
+            .par_chunks_exact_mut(row_width)
+            .for_each(|row| l2_normalize_in_place(row, eps));
+        return;
+    }
     for row in matrix.chunks_exact_mut(row_width) {
         l2_normalize_in_place(row, eps);
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DoryWeightAnchor {
+    tensor_count: usize,
+    total_weight_bytes: usize,
+    lead_ptr: usize,
+    lead_byte_len: usize,
+    lead_quant: Option<QuantType>,
+    lead_fingerprint: u64,
+}
+
+impl DoryWeightAnchor {
+    fn from_weights(weights: &dyn ModelWeights) -> Self {
+        let mut anchor = Self {
+            tensor_count: weights.tensor_count(),
+            total_weight_bytes: weights.total_weight_bytes(),
+            lead_ptr: 0,
+            lead_byte_len: 0,
+            lead_quant: None,
+            lead_fingerprint: 0,
+        };
+        for name in [
+            "token_embd.weight",
+            "blk.0.attn_q.weight",
+            "output_norm.weight",
+        ] {
+            if let Ok(v) = weights.tensor(name) {
+                let raw = v.as_bytes();
+                let mut h = 0xcbf2_9ce4_8422_2325_u64;
+                let mix = |h: &mut u64, slice: &[u8]| {
+                    for &b in slice {
+                        *h ^= u64::from(b);
+                        *h = h.wrapping_mul(0x0100_0000_01b3);
+                    }
+                };
+                let head = raw.len().min(64);
+                mix(&mut h, &raw[..head]);
+                if raw.len() > 128 {
+                    let mid = raw.len() / 2;
+                    mix(&mut h, &raw[mid - 32..mid + 32]);
+                }
+                if raw.len() > 64 {
+                    mix(&mut h, &raw[raw.len() - 64..]);
+                }
+                anchor.lead_ptr = raw.as_ptr().addr();
+                anchor.lead_byte_len = raw.len();
+                anchor.lead_quant = Some(v.quant());
+                anchor.lead_fingerprint = h;
+                break;
+            }
+        }
+        anchor
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DoryRecipeCacheKey {
+    hidden_dim: u32,
+    ffn_dim: u32,
+    num_heads: u32,
+    num_kv_heads: u32,
+    head_dim: u32,
+    n_input_layers: u32,
+    n_recurrent_layers: u32,
+    n_output_layers: u32,
+    n_loops: u32,
+    layer_pattern: String,
+    rope_profile: String,
+    rope_theta_full_bits: u32,
+    rope_theta_swa_bits: u32,
+    init_std_bits: u32,
+    alpha_init_bits: u32,
+    gate_init_bits: u32,
+    vocab_size: usize,
+}
+
+impl DoryRecipeCacheKey {
+    fn from_recipe(r: &DoryRecipe) -> Self {
+        Self {
+            hidden_dim: r.hidden_dim,
+            ffn_dim: r.ffn_dim,
+            num_heads: r.num_heads,
+            num_kv_heads: r.num_kv_heads,
+            head_dim: r.head_dim,
+            n_input_layers: r.n_input_layers,
+            n_recurrent_layers: r.n_recurrent_layers,
+            n_output_layers: r.n_output_layers,
+            n_loops: r.n_loops,
+            layer_pattern: r.layer_pattern.as_ref().to_owned(),
+            rope_profile: r.rope_profile.as_ref().to_owned(),
+            rope_theta_full_bits: r.rope_theta_full.to_bits(),
+            rope_theta_swa_bits: r.rope_theta_swa.to_bits(),
+            init_std_bits: r.init_std.to_bits(),
+            alpha_init_bits: r.alpha_init.to_bits(),
+            gate_init_bits: r.gate_init.to_bits(),
+            vocab_size: r.vocab_size,
+        }
+    }
+}
+
+struct GlobalDoryCacheEntry {
+    anchor: DoryWeightAnchor,
+    recipe_key: DoryRecipeCacheKey,
+    cache: Arc<DoryPhysicalCache>,
+}
+
+static GLOBAL_DORY_CACHE: Mutex<Option<GlobalDoryCacheEntry>> = Mutex::new(None);
+
+fn get_or_build_global_dory_cache(
+    recipe: &DoryRecipe,
+    weights: &dyn ModelWeights,
+) -> Result<Arc<DoryPhysicalCache>, K3Error> {
+    let anchor = DoryWeightAnchor::from_weights(weights);
+    let recipe_key = DoryRecipeCacheKey::from_recipe(recipe);
+    {
+        let guard = GLOBAL_DORY_CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = guard.as_ref()
+            && entry.anchor == anchor
+            && entry.recipe_key == recipe_key
+        {
+            return Ok(Arc::clone(&entry.cache));
+        }
+    }
+    let built = Arc::new(DoryPhysicalCache::build(recipe, weights)?);
+    let mut guard = GLOBAL_DORY_CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    *guard = Some(GlobalDoryCacheEntry {
+        anchor,
+        recipe_key,
+        cache: Arc::clone(&built),
+    });
+    Ok(built)
+}
+
 enum ResolvedCache<'a> {
     Borrowed(&'a DoryPhysicalCache),
-    Owned(Box<DoryPhysicalCache>),
+    Shared(Arc<DoryPhysicalCache>),
 }
 
 impl ResolvedCache<'_> {
     fn as_ref(&self) -> &DoryPhysicalCache {
         match self {
             Self::Borrowed(cache) => cache,
-            Self::Owned(cache) => cache.as_ref(),
+            Self::Shared(cache) => cache.as_ref(),
         }
     }
 }
@@ -2168,7 +2372,7 @@ fn apply_ngpt_residual_update_with_scratch(
     {
         let _ = residual_scratch;
         for ((a, &b), &al) in cur.iter_mut().zip(sub_out.iter()).zip(alpha.iter()) {
-            *a += al.abs() * (b - *a);
+            *a += al.abs().clamp(0.0, 1.0) * (b - *a);
         }
         l2_normalize_in_place(cur, DORY_L2_EPS);
         Ok(())
@@ -2402,11 +2606,11 @@ fn project_and_norm_attention_qkv(
         wgate.project_m1_prequantized(projected.gate, &act, workers)?;
     }
 
-    // Dual-theta NeoX RoPE from precomputed token cos/sin tables (`FullAttention` -> 10M, `SWA` -> 10K)
-    let (cos, sin) = if *kind == DorySubLayerKind::FullAttention {
-        (&*state.cos_full, &*state.sin_full)
-    } else {
+    // Dual-theta NeoX RoPE from precomputed token cos/sin tables (`FullAttention` -> global, `SWA` -> local, or `dory.rope.profile`)
+    let (cos, sin) = if recipe.sublayer_uses_swa_rope(*physical_idx, *kind) {
         (&*state.cos_swa, &*state.sin_swa)
+    } else {
+        (&*state.cos_full, &*state.sin_full)
     };
     apply_neox_rope_with_cos_sin(projected.q, num_heads, head_dim, cos, sin)?;
     apply_neox_rope_with_cos_sin(projected.k, num_kv_heads, head_dim, cos, sin)?;
@@ -2656,10 +2860,11 @@ fn run_dory_attention_batched_cached(
     wv.project_batch_prepared(&mut scratch.v, &scratch.act_batch)?;
     wgate.project_batch_prepared(&mut scratch.gate, &scratch.act_batch)?;
 
-    let theta = if *kind == DorySubLayerKind::FullAttention {
-        recipe.rope_theta_full
-    } else {
+    let use_swa = recipe.sublayer_uses_swa_rope(*physical_idx, *kind);
+    let theta = if use_swa {
         recipe.rope_theta_swa
+    } else {
+        recipe.rope_theta_full
     };
     let init_std = recipe.init_std.max(1e-6);
     let sqrt_head_dim = (head_dim as f32).sqrt();
@@ -2733,6 +2938,29 @@ fn apply_batched_rope_and_qk_sqk(
     let q_dim = num_heads * head_dim;
     let kv_dim = num_kv_heads * head_dim;
     let kv_group_size = (num_heads / num_kv_heads).max(1);
+    #[cfg(not(miri))]
+    if m >= 8 && rayon::current_num_threads() > 1 {
+        q.par_chunks_exact_mut(q_dim)
+            .zip(k.par_chunks_exact_mut(kv_dim))
+            .enumerate()
+            .for_each(|(row_m, (q_row, k_row))| {
+                let pos = start_pos + row_m;
+                apply_neox_rope(q_row, num_heads, head_dim, pos, theta);
+                apply_neox_rope(k_row, num_kv_heads, head_dim, pos, theta);
+                apply_qk_head_norm_and_sqk(
+                    q_row,
+                    k_row,
+                    qk_scale,
+                    num_heads,
+                    num_kv_heads,
+                    head_dim,
+                    kv_group_size,
+                    sqrt_head_dim,
+                    init_std,
+                );
+            });
+        return;
+    }
     for row_m in 0..m {
         let pos = start_pos + row_m;
         let q_row = &mut q[row_m * q_dim..(row_m + 1) * q_dim];
@@ -3424,6 +3652,10 @@ impl ArchRecipe for DoryRecipe {
             )?;
         }
 
+        if self.physical_cache.is_none() {
+            let _ = get_or_build_global_dory_cache(&effective, weights)?;
+        }
+
         Ok(())
     }
 
@@ -3579,17 +3811,17 @@ fn populate_dory_logits(
     weights: &dyn ModelWeights,
     cache: Option<&DoryPhysicalCache>,
 ) -> Result<(), K3Error> {
-    let q8_0_bytes = quant::q8_0_scratch_bytes(hidden.len());
-    let req = align_scratch_slot_bytes(q8_0_bytes)?;
+    let m1_bytes = quant::m1_act_scratch_bytes(hidden.len());
+    let req = align_scratch_slot_bytes(m1_bytes)?;
     let mut ws = ScratchWorkspace::new(req)?;
     let scope = ws.scope();
-    let act_q8_0 = if q8_0_bytes > 0 {
-        scope.alloc_u8(q8_0_bytes)?
+    let act_scratch = if m1_bytes > 0 {
+        scope.alloc_u8(m1_bytes)?
     } else {
         &mut []
     };
     let workers = quant::effective_worker_count(recipe.worker_partitions);
-    populate_dory_logits_with_scratch(recipe, hidden, logits, weights, cache, act_q8_0, workers)
+    populate_dory_logits_with_scratch(recipe, hidden, logits, weights, cache, act_scratch, workers)
 }
 
 fn populate_dory_logits_with_scratch(
@@ -3642,8 +3874,7 @@ fn populate_dory_logits_with_scratch(
     let (vocab_rows, _) = quant::resolve_2d_dims(&lm_w, hidden.len())?;
     let proj_len = logits.len().min(vocab_rows);
     let matrix = quant::RawWeightMatrix::from_tensor_view(&lm_w, vocab_rows, hidden.len())?;
-    let act =
-        quant::prepare_m1_activation(hidden, quant::uses_q8_0_activation(lm_w.quant()), act_q8_0)?;
+    let act = quant::prepare_m1_activation(hidden, lm_w.quant(), act_q8_0)?;
     quant::project_raw_rows_partitioned(&mut logits[..proj_len], matrix, &act, workers)?;
     if proj_len < logits.len() {
         logits[proj_len..].fill(0.0);

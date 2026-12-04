@@ -12,11 +12,13 @@ use rayon::prelude::*;
 pub(crate) use jero_kernels_rvv::bf16_to_f32_finite;
 #[cfg(feature = "with-kernels")]
 use jero_kernels_rvv::{
-    BaselineKernel, BlockQ8_0, Q4_0_BLOCK_BYTES, Q4_0_BLOCK_ELEMENTS, Q4_K_M_BLOCK_BYTES,
+    BaselineKernel, BlockQ8_0, BlockQ8K, Q4_0_BLOCK_BYTES, Q4_0_BLOCK_ELEMENTS, Q4_K_M_BLOCK_BYTES,
     Q4_K_M_BLOCK_ELEMENTS, Q5_K_BLOCK_BYTES, Q5_K_BLOCK_ELEMENTS, Q6_K_BLOCK_BYTES,
-    Q6_K_BLOCK_ELEMENTS, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_ELEMENTS, QuantizedActQ8View, RepackedWeight,
-    VectorKernel, dequantize_token_row, f16_to_f32_finite, gemv_q4_0_q8_0, gemv_q5_0_q8_0,
-    quantize_row_q8_0, vec_dot_bf16, vec_dot_f16, vec_dot_q4_0,
+    Q6_K_BLOCK_ELEMENTS, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_ELEMENTS, Q8_K_BLOCK_ELEMENTS,
+    QuantizedActQ8View, RepackedWeight, VectorKernel, dequantize_token_row, f16_to_f32_finite,
+    quantize_row_q8_0, quantize_row_q8_k, vec_dot_bf16, vec_dot_f16, vec_dot_q4_0,
+    vec_dot_q4_0_q8_0, vec_dot_q4_k_q8_k, vec_dot_q5_0_q8_0_blocks, vec_dot_q5_k_q8_k,
+    vec_dot_q6_k_q8_k, vec_dot_q8_0_q8_0,
 };
 
 #[cfg(not(feature = "with-kernels"))]
@@ -853,12 +855,14 @@ impl<'a> RawWeightMatrix<'a> {
     }
 }
 
-/// Quantized `M = 1` activation views (`Q8_0`) reused across sibling projections.
+/// Quantized `M = 1` activation views (`Q8_0` or `Q8_K`) reused across rows and projections.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct M1Activation<'a> {
     pub input: &'a [f32],
     #[cfg(feature = "with-kernels")]
     pub q8_0: &'a [BlockQ8_0],
+    #[cfg(feature = "with-kernels")]
+    pub q8_k: &'a [BlockQ8K],
 }
 
 #[cfg(not(feature = "with-kernels"))]
@@ -869,23 +873,95 @@ impl<'a> M1Activation<'a> {
 }
 
 /// Returns `true` when `quant` consumes `BlockQ8_0` (`32`-element) quantized activations on raw LM heads.
+#[cfg(feature = "with-kernels")]
 #[inline]
 pub(crate) const fn uses_q8_0_activation(quant: QuantType) -> bool {
     matches!(quant, QuantType::Q4_0 | QuantType::Q5_0)
 }
 
-/// Required byte length for `BlockQ8_0` scratch accommodating `max_cols` elements.
+/// Returns `true` when `quant` consumes `BlockQ8K` (`256`-element) quantized activations on raw LM heads.
+#[cfg(feature = "with-kernels")]
 #[inline]
-pub(crate) const fn q8_0_scratch_bytes(max_cols: usize) -> usize {
+pub(crate) const fn uses_q8_k_activation(quant: QuantType) -> bool {
+    matches!(quant, QuantType::Q4_K_M | QuantType::Q5_K | QuantType::Q6_K)
+}
+
+/// Required byte length for `BlockQ8_0` or `BlockQ8K` scratch accommodating `max_cols` elements.
+#[inline]
+pub(crate) const fn m1_act_scratch_bytes(max_cols: usize) -> usize {
     #[cfg(feature = "with-kernels")]
     {
-        (max_cols / Q8_0_BLOCK_ELEMENTS).saturating_mul(size_of::<BlockQ8_0>())
+        let b0 = (max_cols / Q8_0_BLOCK_ELEMENTS).saturating_mul(size_of::<BlockQ8_0>());
+        let bk = (max_cols / Q8_K_BLOCK_ELEMENTS).saturating_mul(size_of::<BlockQ8K>());
+        if b0 > bk { b0 } else { bk }
     }
     #[cfg(not(feature = "with-kernels"))]
     {
         let _ = max_cols;
         0
     }
+}
+
+/// Pre-warms `jero_kernels_rvv`'s process-global `256 KiB` F16 LUT at cache build time so
+/// steady-state `decode_step` performs zero heap allocations for `F16` LM heads.
+pub(crate) fn warmup_f16_lut() {
+    #[cfg(feature = "with-kernels")]
+    if let Ok(view) =
+        TensorView::from_bytes("f16_lut_warmup", QuantType::F16, &[1, 1], 0, &[0_u8, 0_u8])
+    {
+        let mut out = [0.0_f32; 1];
+        let _ = vec_dot_f16(&mut out, &view, &[0.0_f32; 1]);
+    }
+}
+
+/// Converts a `128-byte`-aligned zero-initialized byte slice into a mutable `&mut [BlockQ8K]` view.
+#[cfg(feature = "with-kernels")]
+fn bytes_to_q8_k_blocks_mut(bytes: &mut [u8], blocks: usize) -> Result<&mut [BlockQ8K], K3Error> {
+    let needed =
+        blocks
+            .checked_mul(size_of::<BlockQ8K>())
+            .ok_or_else(|| K3Error::TensorBoundsError {
+                tensor_name: "q8_k_scratch".to_owned(),
+                offset: 0,
+                byte_len: usize::MAX,
+                buffer_len: bytes.len(),
+                reason: "q8_k scratch size overflow".to_owned(),
+            })?;
+    if bytes.len() < needed {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: "q8_k_scratch".to_owned(),
+            offset: 0,
+            byte_len: needed,
+            buffer_len: bytes.len(),
+            reason: format!(
+                "q8_k scratch bytes {} shorter than required {needed}",
+                bytes.len()
+            ),
+        });
+    }
+    if blocks == 0 {
+        return Ok(&mut []);
+    }
+    let slice = &mut bytes[..needed];
+    if slice.as_ptr().align_offset(align_of::<BlockQ8K>()) != 0 {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: "q8_k_scratch".to_owned(),
+            offset: 0,
+            byte_len: needed,
+            buffer_len: slice.len(),
+            reason: "q8_k scratch pointer is not 4-byte aligned".to_owned(),
+        });
+    }
+    slice.fill(0);
+    #[expect(
+        clippy::cast_ptr_alignment,
+        reason = "verified align_offset(align_of::<BlockQ8K>()) == 0 above"
+    )]
+    let ptr = slice.as_mut_ptr().cast::<BlockQ8K>();
+    // SAFETY: `slice` is exclusively borrowed, `BlockQ8K`-aligned (`align_offset == 0` verified above),
+    // zero-initialized (`#[repr(C)] BlockQ8K` is plain scalar bytes/ints with zero invalid bit patterns),
+    // and spans `blocks * size_of::<BlockQ8K>()` bytes; `slice` is not accessed again.
+    Ok(unsafe { core::slice::from_raw_parts_mut(ptr, blocks) })
 }
 
 /// Converts a `128-byte`-aligned zero-initialized byte slice into a mutable `&mut [BlockQ8_0]` view.
@@ -938,35 +1014,57 @@ fn bytes_to_q8_0_blocks_mut(bytes: &mut [u8], blocks: usize) -> Result<&mut [Blo
     Ok(unsafe { core::slice::from_raw_parts_mut(ptr, blocks) })
 }
 
-/// Quantizes `input` into caller-supplied `Q8_0` scratch so sibling projections share
-/// quantized activations without heap allocation.
+/// Quantizes `input` once into caller-supplied `Q8_0` or `Q8_K` scratch so all output partitions
+/// reuse quantized activations without heap allocation.
 #[cfg_attr(
     not(feature = "with-kernels"),
     expect(
         clippy::unnecessary_wraps,
-        reason = "with-kernels feature branch quantizes Q8_0 fallibly into caller scratch"
+        reason = "with-kernels feature branch quantizes Q8_0/Q8_K fallibly into caller scratch"
     )
 )]
 pub(crate) fn prepare_m1_activation<'a>(
     input: &'a [f32],
-    need_q8_0: bool,
-    q8_0_scratch: &'a mut [u8],
+    quant: QuantType,
+    act_scratch: &'a mut [u8],
 ) -> Result<M1Activation<'a>, K3Error> {
     #[cfg(feature = "with-kernels")]
     {
-        let q8_0 = if need_q8_0 && !input.is_empty() && input.len() % Q8_0_BLOCK_ELEMENTS == 0 {
+        if uses_q8_0_activation(quant)
+            && !input.is_empty()
+            && input.len() % Q8_0_BLOCK_ELEMENTS == 0
+        {
             let blocks = input.len() / Q8_0_BLOCK_ELEMENTS;
-            let dst = bytes_to_q8_0_blocks_mut(q8_0_scratch, blocks)?;
+            let dst = bytes_to_q8_0_blocks_mut(act_scratch, blocks)?;
             quantize_row_q8_0(input, dst)?;
-            &*dst
-        } else {
-            &[]
-        };
-        Ok(M1Activation { input, q8_0 })
+            return Ok(M1Activation {
+                input,
+                q8_0: &*dst,
+                q8_k: &[],
+            });
+        }
+        if uses_q8_k_activation(quant)
+            && !input.is_empty()
+            && input.len() % Q8_K_BLOCK_ELEMENTS == 0
+        {
+            let blocks = input.len() / Q8_K_BLOCK_ELEMENTS;
+            let dst = bytes_to_q8_k_blocks_mut(act_scratch, blocks)?;
+            quantize_row_q8_k(input, dst)?;
+            return Ok(M1Activation {
+                input,
+                q8_0: &[],
+                q8_k: &*dst,
+            });
+        }
+        Ok(M1Activation {
+            input,
+            q8_0: &[],
+            q8_k: &[],
+        })
     }
     #[cfg(not(feature = "with-kernels"))]
     {
-        let _ = (need_q8_0, q8_0_scratch);
+        let _ = (quant, act_scratch);
         Ok(M1Activation { input })
     }
 }
@@ -1215,9 +1313,44 @@ fn project_raw_row_slice(
 
     #[cfg(feature = "with-kernels")]
     {
+        let row_bytes = raw_row_byte_len(tensor_name, quant, cols)?;
         match quant {
-            QuantType::Q4_0 if !act.q8_0.is_empty() => gemv_q4_0_q8_0(output, &sub_view, act.q8_0),
-            QuantType::Q5_0 if !act.q8_0.is_empty() => gemv_q5_0_q8_0(output, &sub_view, act.q8_0),
+            QuantType::Q4_0 if !act.q8_0.is_empty() => {
+                for (slot, row_raw) in output.iter_mut().zip(chunk_raw.chunks_exact(row_bytes)) {
+                    *slot = vec_dot_q4_0_q8_0(row_raw, act.q8_0)?;
+                }
+                Ok(())
+            }
+            QuantType::Q5_0 if !act.q8_0.is_empty() => {
+                for (slot, row_raw) in output.iter_mut().zip(chunk_raw.chunks_exact(row_bytes)) {
+                    *slot = vec_dot_q5_0_q8_0_blocks(row_raw, act.q8_0)?;
+                }
+                Ok(())
+            }
+            QuantType::Q8_0 if !act.q8_0.is_empty() => {
+                for (slot, row_raw) in output.iter_mut().zip(chunk_raw.chunks_exact(row_bytes)) {
+                    *slot = vec_dot_q8_0_q8_0(row_raw, act.q8_0)?;
+                }
+                Ok(())
+            }
+            QuantType::Q4_K_M if !act.q8_k.is_empty() => {
+                for (slot, row_raw) in output.iter_mut().zip(chunk_raw.chunks_exact(row_bytes)) {
+                    *slot = vec_dot_q4_k_q8_k(row_raw, act.q8_k)?;
+                }
+                Ok(())
+            }
+            QuantType::Q5_K if !act.q8_k.is_empty() => {
+                for (slot, row_raw) in output.iter_mut().zip(chunk_raw.chunks_exact(row_bytes)) {
+                    *slot = vec_dot_q5_k_q8_k(row_raw, act.q8_k)?;
+                }
+                Ok(())
+            }
+            QuantType::Q6_K if !act.q8_k.is_empty() => {
+                for (slot, row_raw) in output.iter_mut().zip(chunk_raw.chunks_exact(row_bytes)) {
+                    *slot = vec_dot_q6_k_q8_k(row_raw, act.q8_k)?;
+                }
+                Ok(())
+            }
             QuantType::Q4_0 => vec_dot_q4_0(output, &sub_view, act.input),
             QuantType::Q8_0 => BaselineKernel::new().vec_dot_q8_0(output, &sub_view, act.input),
             QuantType::Q4_K_M => BaselineKernel::new().vec_dot_q4_k_m(output, &sub_view, act.input),

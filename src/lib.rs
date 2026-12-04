@@ -1178,6 +1178,62 @@ mod tests {
     }
 
     #[test]
+    fn test_dory_rope_profile_int_array_gate_init_fallback_and_residual_clamp() {
+        use jero_core::{
+            GgufArray, GgufFile, GgufValue, test_helpers::create_synthetic_gguf_v3_with_kvs,
+        };
+
+        // Integer array encoding [2, 1, 2] + omitted dory.gate_init fallback (sqrt(hidden_dim))
+        let kvs_arr = [
+            ("dory.block_count", GgufValue::Uint32(0)),
+            ("dory.input_layer_count", GgufValue::Uint32(1)),
+            ("dory.recurrent_layer_count", GgufValue::Uint32(1)),
+            ("dory.output_layer_count", GgufValue::Uint32(1)),
+            ("dory.num_loops", GgufValue::Uint32(1)),
+            (
+                "dory.recurrent_kv_cache_mode",
+                GgufValue::String("per_loop"),
+            ),
+            ("dory.layer_pattern", GgufValue::String("S-*")),
+            (
+                "dory.rope.profile",
+                GgufValue::Array(GgufArray::Uint32(vec![2, 1, 2])),
+            ),
+            ("dory.embedding_length", GgufValue::Uint32(16)),
+            ("dory.attention.head_count", GgufValue::Uint32(2)),
+            ("dory.attention.head_count_kv", GgufValue::Uint32(1)),
+        ];
+        let bytes = create_synthetic_gguf_v3_with_kvs("dory", 32, &kvs_arr, &[]);
+        let gguf = GgufFile::parse(&bytes).unwrap();
+        let recipe = DoryRecipe::from_gguf(&gguf).unwrap();
+        assert_eq!(recipe.rope_profile.as_ref(), "profile_array:2,1,2");
+        assert!(recipe.sublayer_uses_swa_rope(0, DorySubLayerKind::FullAttention));
+        assert!(!recipe.sublayer_uses_swa_rope(1, DorySubLayerKind::SlidingAttention));
+        assert!(recipe.sublayer_uses_swa_rope(2, DorySubLayerKind::FullAttention));
+        assert!(
+            (recipe.gate_init - 4.0).abs() < 1e-5,
+            "gate_init must fall back to sqrt(16)=4.0, got {}",
+            recipe.gate_init
+        );
+
+        // Empty array must fail closed.
+        assert!(
+            DoryRecipe::parse_rope_profile(&GgufValue::Array(GgufArray::Uint32(Vec::new())))
+                .is_err()
+        );
+
+        // nGPT residual lerp clamps |alpha| to [0.0, 1.0].
+        let mut h = [1.0_f32, 0.0, 0.0, 0.0];
+        let sub = [0.0_f32, 1.0, 0.0, 0.0];
+        let alpha = [2.5_f32; 4];
+        apply_ngpt_residual_update(&mut h, &sub, &alpha).unwrap();
+        assert!(
+            (h[0]).abs() < 1e-6 && (h[1] - 1.0).abs() < 1e-6,
+            "clamped LERP to 1.0 must land on sub_out: {h:?}"
+        );
+    }
+
+    #[test]
     fn test_dory_validate_model_and_fail_closed_missing_tensors() {
         use jero_core::{GgufFile, GgufValue, test_helpers::create_synthetic_gguf_v3_with_kvs};
 
