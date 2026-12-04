@@ -1234,6 +1234,56 @@ mod tests {
     }
 
     #[test]
+    fn test_dory_explicit_residual_alpha_scaling_and_attention_scale_parity() {
+        let mut r_low = compact_test_recipe("S-*", 1, 1, 1, 1);
+        r_low.init_std = 0.0177;
+        r_low.alpha_init = 0.05;
+
+        let mut weights = OwnedTestWeights::for_recipe(&r_low, 4, true);
+        let alpha_bytes = encode_f32_slice(&[0.0177_f32; 4]);
+        for p in 0..3 {
+            weights.upsert(
+                &format!("blk.{p}.residual_alpha.weight"),
+                QuantType::F32,
+                vec![4],
+                alpha_bytes.clone(),
+            );
+        }
+
+        let cache_low = r_low.build_physical_cache(&weights).unwrap();
+        let mut r_high = r_low.clone();
+        r_high.alpha_init = 0.25;
+        let cache_high = r_high.build_physical_cache(&weights).unwrap();
+
+        let n_kv = r_low.attention_kv_layer_count().unwrap();
+        let kv_len = n_kv * 2 * 4 * (r_low.num_kv_heads as usize) * (r_low.head_dim as usize);
+        let mut kv_low = vec![0.0_f32; kv_len];
+        let mut logits_low = [0.0_f32; 4];
+        let mut ctx_low = ExecutionContext::new(&[0, 1], 4, &mut logits_low, &mut kv_low).unwrap();
+        r_low
+            .with_physical_cache(std::sync::Arc::new(cache_low))
+            .prefill_step(&mut ctx_low, &weights)
+            .unwrap();
+
+        let mut kv_high = vec![0.0_f32; kv_len];
+        let mut logits_high = [0.0_f32; 4];
+        let mut ctx_high =
+            ExecutionContext::new(&[0, 1], 4, &mut logits_high, &mut kv_high).unwrap();
+        r_high
+            .with_physical_cache(std::sync::Arc::new(cache_high))
+            .prefill_step(&mut ctx_high, &weights)
+            .unwrap();
+
+        assert!(
+            logits_low
+                .iter()
+                .zip(logits_high.iter())
+                .any(|(a, b)| (a - b).abs() > 1e-4),
+            "explicit residual_alpha must scale by alpha_init/init_std: {logits_low:?} vs {logits_high:?}"
+        );
+    }
+
+    #[test]
     fn test_dory_validate_model_and_fail_closed_missing_tensors() {
         use jero_core::{GgufFile, GgufValue, test_helpers::create_synthetic_gguf_v3_with_kvs};
 

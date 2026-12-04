@@ -530,10 +530,6 @@ fn naive_causal_attention_reference(
         for kh in 0..num_kv_heads {
             let sl = &mut k[kh * head_dim..(kh + 1) * head_dim];
             l2_normalize_in_place(sl, DORY_L2_EPS);
-            let sq = default_qk * sqrt_head / init_std;
-            for val in sl.iter_mut() {
-                *val *= sq * sq;
-            }
         }
 
         ks.push(k);
@@ -555,7 +551,7 @@ fn naive_causal_attention_reference(
             for k_hist in &ks[window_start..valid_len] {
                 let kh_slice = &k_hist[kh * head_dim..(kh + 1) * head_dim];
                 let dot: f32 = qh.iter().zip(kh_slice.iter()).map(|(a, b)| a * b).sum();
-                let sc = dot * sqrt_head;
+                let sc = dot / sqrt_head;
                 if sc > max_s {
                     max_s = sc;
                 }

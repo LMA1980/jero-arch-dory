@@ -1604,6 +1604,7 @@ impl DoryRecipe {
     ) -> Result<(), K3Error> {
         for p in phys_range {
             let sublayer = cache.get(p)?;
+            let alpha_scale = sublayer.residual_alpha_scale();
             match sublayer {
                 DoryPhysicalSubLayer::Attention { attn_alpha, .. } => {
                     let (kv_slot, kv) =
@@ -1615,6 +1616,7 @@ impl DoryRecipe {
                         cur,
                         &scratch.sub_out,
                         attn_alpha.as_slice(),
+                        alpha_scale,
                         &mut scratch.residual_row,
                         m,
                     )?;
@@ -1625,6 +1627,7 @@ impl DoryRecipe {
                         cur,
                         &scratch.sub_out,
                         mlp_alpha.as_slice(),
+                        alpha_scale,
                         &mut scratch.residual_row,
                         m,
                     )?;
@@ -1651,6 +1654,7 @@ impl DoryRecipe {
         workers: usize,
     ) -> Result<(), K3Error> {
         let sublayer = cache.get(physical_idx)?;
+        let alpha_scale = sublayer.residual_alpha_scale();
         let run_in_scope = |scope: &ScratchScope<'_>| -> Result<(), K3Error> {
             let hidden_dim = state.cur.len();
             match sublayer {
@@ -1662,10 +1666,11 @@ impl DoryRecipe {
                     run_dory_attention_in_scope(
                         self, pos, kv_slot, kv, sublayer, state, scope, sub_out, workers,
                     )?;
-                    apply_ngpt_residual_update_with_scratch(
+                    apply_ngpt_residual_update_with_scratch_scaled(
                         state.cur,
                         sub_out,
                         attn_alpha.as_slice(),
+                        alpha_scale,
                         residual_scratch,
                     )
                 }
@@ -1673,10 +1678,11 @@ impl DoryRecipe {
                     let sub_out = scope.alloc_f32(hidden_dim)?;
                     let residual_scratch = scope.alloc_f32(hidden_dim)?;
                     run_dory_mlp_in_scope(self, sublayer, state.cur, scope, sub_out, workers)?;
-                    apply_ngpt_residual_update_with_scratch(
+                    apply_ngpt_residual_update_with_scratch_scaled(
                         state.cur,
                         sub_out,
                         mlp_alpha.as_slice(),
+                        alpha_scale,
                         residual_scratch,
                     )
                 }
@@ -2343,13 +2349,20 @@ pub fn apply_ngpt_residual_update(
     alpha: &[f32],
 ) -> Result<(), K3Error> {
     let mut residual_scratch = vec![0.0_f32; cur.len()];
-    apply_ngpt_residual_update_with_scratch(cur, sub_out, alpha, &mut residual_scratch)
+    apply_ngpt_residual_update_with_scratch_scaled(
+        cur,
+        sub_out,
+        alpha,
+        1.0_f32,
+        &mut residual_scratch,
+    )
 }
 
-fn apply_ngpt_residual_update_with_scratch(
+fn apply_ngpt_residual_update_with_scratch_scaled(
     cur: &mut [f32],
     sub_out: &[f32],
     alpha: &[f32],
+    alpha_scale: f32,
     residual_scratch: &mut [f32],
 ) -> Result<(), K3Error> {
     if cur.len() != sub_out.len() || cur.len() != alpha.len() || cur.len() != residual_scratch.len()
@@ -2366,13 +2379,21 @@ fn apply_ngpt_residual_update_with_scratch(
     {
         residual_scratch.copy_from_slice(cur);
         cur.copy_from_slice(sub_out);
-        ngpt_residual_lerp_in_place(residual_scratch, cur, alpha, 1.0, DORY_L2_EPS)
+        ngpt_residual_lerp_in_place(residual_scratch, cur, alpha, alpha_scale, DORY_L2_EPS)
     }
     #[cfg(not(feature = "with-kernels"))]
     {
-        let _ = residual_scratch;
-        for ((a, &b), &al) in cur.iter_mut().zip(sub_out.iter()).zip(alpha.iter()) {
-            *a += al.abs().clamp(0.0, 1.0) * (b - *a);
+        residual_scratch.copy_from_slice(cur);
+        cur.copy_from_slice(sub_out);
+        l2_normalize_in_place(residual_scratch, DORY_L2_EPS);
+        l2_normalize_in_place(cur, DORY_L2_EPS);
+        for ((a, &r), &al) in cur
+            .iter_mut()
+            .zip(residual_scratch.iter())
+            .zip(alpha.iter())
+        {
+            let eff_alpha = (al * alpha_scale).abs().clamp(0.0, 1.0);
+            *a = r + eff_alpha * (*a - r);
         }
         l2_normalize_in_place(cur, DORY_L2_EPS);
         Ok(())
@@ -2383,6 +2404,7 @@ fn apply_ngpt_residual_update_batch(
     cur: &mut [f32],
     sub_out: &[f32],
     alpha: &[f32],
+    alpha_scale: f32,
     residual_scratch: &mut [f32],
     m: usize,
 ) -> Result<(), K3Error> {
@@ -2406,7 +2428,13 @@ fn apply_ngpt_residual_update_batch(
         });
     }
     for (cur_row, sub_row) in cur.chunks_exact_mut(width).zip(sub_out.chunks_exact(width)) {
-        apply_ngpt_residual_update_with_scratch(cur_row, sub_row, alpha, residual_scratch)?;
+        apply_ngpt_residual_update_with_scratch_scaled(
+            cur_row,
+            sub_row,
+            alpha,
+            alpha_scale,
+            residual_scratch,
+        )?;
     }
     Ok(())
 }
@@ -2615,7 +2643,6 @@ fn project_and_norm_attention_qkv(
     apply_neox_rope_with_cos_sin(projected.q, num_heads, head_dim, cos, sin)?;
     apply_neox_rope_with_cos_sin(projected.k, num_kv_heads, head_dim, cos, sin)?;
 
-    let kv_group_size = (num_heads / num_kv_heads).max(1);
     apply_qk_head_norm_and_sqk(
         projected.q,
         projected.k,
@@ -2623,7 +2650,6 @@ fn project_and_norm_attention_qkv(
         num_heads,
         num_kv_heads,
         head_dim,
-        kv_group_size,
         sqrt_head_dim,
         init_std,
     );
@@ -2773,7 +2799,7 @@ fn run_dory_attention_in_scope(
         projected.v,
         attn_heads_out,
         scores_scratch,
-        sqrt_head_dim,
+        1.0_f32 / sqrt_head_dim,
     )?;
 
     apply_attention_sigmoid_gate_and_norm(
@@ -2896,7 +2922,7 @@ fn run_dory_attention_batched_cached(
         num_heads,
         num_kv_heads,
         head_dim,
-        sqrt_head_dim,
+        1.0_f32 / sqrt_head_dim,
         scratch,
     )?;
 
@@ -2937,7 +2963,6 @@ fn apply_batched_rope_and_qk_sqk(
 ) {
     let q_dim = num_heads * head_dim;
     let kv_dim = num_kv_heads * head_dim;
-    let kv_group_size = (num_heads / num_kv_heads).max(1);
     #[cfg(not(miri))]
     if m >= 8 && rayon::current_num_threads() > 1 {
         q.par_chunks_exact_mut(q_dim)
@@ -2954,7 +2979,6 @@ fn apply_batched_rope_and_qk_sqk(
                     num_heads,
                     num_kv_heads,
                     head_dim,
-                    kv_group_size,
                     sqrt_head_dim,
                     init_std,
                 );
@@ -2974,7 +2998,6 @@ fn apply_batched_rope_and_qk_sqk(
             num_heads,
             num_kv_heads,
             head_dim,
-            kv_group_size,
             sqrt_head_dim,
             init_std,
         );
@@ -3050,7 +3073,7 @@ fn execute_batched_gqa_causal_attention(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "per-token nGPT head L2-normalization and sqk scaling across Q and K"
+    reason = "per-token nGPT head L2-normalization and sqk scaling on Q"
 )]
 fn apply_qk_head_norm_and_sqk(
     q_row: &mut [f32],
@@ -3059,7 +3082,6 @@ fn apply_qk_head_norm_and_sqk(
     num_heads: usize,
     num_kv_heads: usize,
     head_dim: usize,
-    kv_group_size: usize,
     sqrt_head_dim: f32,
     init_std: f32,
 ) {
@@ -3074,11 +3096,6 @@ fn apply_qk_head_norm_and_sqk(
     for kh in 0..num_kv_heads {
         let slice = &mut k_row[kh * head_dim..(kh + 1) * head_dim];
         l2_normalize_in_place(slice, DORY_L2_EPS);
-        let q_head_ref = kh * kv_group_size;
-        for (i, val) in slice.iter_mut().enumerate() {
-            let s = qk_scale[q_head_ref * head_dim + i] * sqrt_head_dim / init_std;
-            *val *= s * s;
-        }
     }
 }
 
