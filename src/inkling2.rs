@@ -1687,7 +1687,7 @@ impl Inkling2Recipe {
             n_phys
         };
 
-        for il in 0..prelude_end {
+        for (il, layer_w) in cache.layers.iter().enumerate().take(prelude_end) {
             self.execute_single_layer(
                 il,
                 il,
@@ -1696,7 +1696,7 @@ impl Inkling2Recipe {
                 start_pos,
                 m,
                 &tau,
-                &cache.layers[il],
+                layer_w,
                 weights,
                 &mut cur,
                 &mut blocks,
@@ -1728,9 +1728,14 @@ impl Inkling2Recipe {
                     blocks.clone_from(&prelude_blocks);
                 }
 
-                for ip in core_start..core_end {
+                for (ip, layer_w) in cache
+                    .layers
+                    .iter()
+                    .enumerate()
+                    .take(core_end)
+                    .skip(core_start)
+                {
                     let slot = self.cache_slot_for(pass, ip);
-                    let layer_w = &cache.layers[ip];
                     let loop_msgs = if pass > 0
                         && let Some(ref msg_q) = layer_w.loop_msg_query
                     {
@@ -1762,7 +1767,7 @@ impl Inkling2Recipe {
                 }
             }
 
-            for il in core_end..n_phys {
+            for (il, layer_w) in cache.layers.iter().enumerate().take(n_phys).skip(core_end) {
                 self.execute_single_layer(
                     il,
                     il,
@@ -1771,7 +1776,7 @@ impl Inkling2Recipe {
                     start_pos,
                     m,
                     &tau,
-                    &cache.layers[il],
+                    layer_w,
                     weights,
                     &mut cur,
                     &mut blocks,
