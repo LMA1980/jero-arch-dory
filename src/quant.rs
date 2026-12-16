@@ -15,10 +15,15 @@ use jero_kernels_rvv::{
     BaselineKernel, BlockQ8_0, BlockQ8K, Q4_0_BLOCK_BYTES, Q4_0_BLOCK_ELEMENTS, Q4_K_M_BLOCK_BYTES,
     Q4_K_M_BLOCK_ELEMENTS, Q5_K_BLOCK_BYTES, Q5_K_BLOCK_ELEMENTS, Q6_K_BLOCK_BYTES,
     Q6_K_BLOCK_ELEMENTS, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_ELEMENTS, Q8_K_BLOCK_ELEMENTS,
-    QuantizedActQ8View, RepackedWeight, VectorKernel, dequantize_token_row, f16_to_f32_finite,
-    quantize_row_q8_0, quantize_row_q8_k, vec_dot_bf16, vec_dot_f16, vec_dot_q4_0,
-    vec_dot_q4_0_q8_0, vec_dot_q4_k_q8_k, vec_dot_q5_0_q8_0_blocks, vec_dot_q5_k_q8_k,
-    vec_dot_q6_k_q8_k, vec_dot_q8_0_q8_0,
+    QuantizedActQ8View, RepackedWeight, VectorKernel, dequantize_row_bytes, dequantize_token_row,
+    f16_to_f32_finite, quantize_row_q8_0, quantize_row_q8_k, vec_dot_bf16, vec_dot_f16,
+    vec_dot_q4_0, vec_dot_q4_0_q8_0, vec_dot_q4_k_q8_k, vec_dot_q5_0_q8_0_blocks,
+    vec_dot_q5_k_q8_k, vec_dot_q6_k_q8_k, vec_dot_q8_0_q8_0,
+};
+#[cfg(all(feature = "with-kernels", not(miri)))]
+use jero_kernels_rvv::{
+    gemv_iq1_m_q8_k, gemv_iq1_s_q8_k, gemv_iq2_s_q8_k, gemv_iq2_xs_q8_k, gemv_iq2_xxs_q8_k,
+    gemv_iq3_s_q8_k, gemv_iq3_xxs_q8_k, gemv_iq4_xs_q8_k,
 };
 
 #[cfg(not(feature = "with-kernels"))]
@@ -101,6 +106,14 @@ pub(crate) const fn quant_block_geometry(quant: QuantType) -> Option<(usize, usi
         QuantType::Q4_K_M => Some((Q4_K_M_BLOCK_ELEMENTS, Q4_K_M_BLOCK_BYTES)),
         QuantType::Q5_K => Some((Q5_K_BLOCK_ELEMENTS, Q5_K_BLOCK_BYTES)),
         QuantType::Q6_K => Some((Q6_K_BLOCK_ELEMENTS, Q6_K_BLOCK_BYTES)),
+        QuantType::IQ2_XXS
+        | QuantType::IQ2_XS
+        | QuantType::IQ2_S
+        | QuantType::IQ1_S
+        | QuantType::IQ1_M
+        | QuantType::IQ3_XXS
+        | QuantType::IQ3_S
+        | QuantType::IQ4_XS => Some((quant.block_elements(), quant.block_bytes())),
         _ => None,
     }
 }
@@ -883,7 +896,20 @@ pub(crate) const fn uses_q8_0_activation(quant: QuantType) -> bool {
 #[cfg(feature = "with-kernels")]
 #[inline]
 pub(crate) const fn uses_q8_k_activation(quant: QuantType) -> bool {
-    matches!(quant, QuantType::Q4_K_M | QuantType::Q5_K | QuantType::Q6_K)
+    matches!(
+        quant,
+        QuantType::Q4_K_M
+            | QuantType::Q5_K
+            | QuantType::Q6_K
+            | QuantType::IQ2_XXS
+            | QuantType::IQ2_XS
+            | QuantType::IQ2_S
+            | QuantType::IQ1_S
+            | QuantType::IQ1_M
+            | QuantType::IQ3_XXS
+            | QuantType::IQ3_S
+            | QuantType::IQ4_XS
+    )
 }
 
 /// Required byte length for `BlockQ8_0` or `BlockQ8K` scratch accommodating `max_cols` elements.
@@ -1289,6 +1315,10 @@ pub(crate) fn project_matrix_rows_stack(
     project_raw_rows_partitioned(output, matrix, &act, workers)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "dispatches raw row slices across scalar F32/F16/BF16 and Q8_0/Q8K/IQ kernels"
+)]
 fn project_raw_row_slice(
     output: &mut [f32],
     tensor_name: &str,
@@ -1366,6 +1396,35 @@ fn project_raw_row_slice(
             ),
             QuantType::F16 => vec_dot_f16(output, &sub_view, act.input),
             QuantType::BF16 => vec_dot_bf16(output, &sub_view, act.input),
+            QuantType::IQ2_XXS
+            | QuantType::IQ2_XS
+            | QuantType::IQ2_S
+            | QuantType::IQ1_S
+            | QuantType::IQ1_M
+            | QuantType::IQ3_XXS
+            | QuantType::IQ3_S
+            | QuantType::IQ4_XS => {
+                #[cfg(not(miri))]
+                if !act.q8_k.is_empty() {
+                    return match quant {
+                        QuantType::IQ2_XXS => gemv_iq2_xxs_q8_k(output, &sub_view, act.q8_k),
+                        QuantType::IQ2_XS => gemv_iq2_xs_q8_k(output, &sub_view, act.q8_k),
+                        QuantType::IQ2_S => gemv_iq2_s_q8_k(output, &sub_view, act.q8_k),
+                        QuantType::IQ1_S => gemv_iq1_s_q8_k(output, &sub_view, act.q8_k),
+                        QuantType::IQ1_M => gemv_iq1_m_q8_k(output, &sub_view, act.q8_k),
+                        QuantType::IQ3_XXS => gemv_iq3_xxs_q8_k(output, &sub_view, act.q8_k),
+                        QuantType::IQ3_S => gemv_iq3_s_q8_k(output, &sub_view, act.q8_k),
+                        QuantType::IQ4_XS => gemv_iq4_xs_q8_k(output, &sub_view, act.q8_k),
+                        _ => unreachable!(),
+                    };
+                }
+                let mut row_buf = vec![0.0_f32; cols];
+                for (slot, row_raw) in output.iter_mut().zip(chunk_raw.chunks_exact(row_bytes)) {
+                    dequantize_row_bytes(quant, row_raw, cols, &mut row_buf)?;
+                    *slot = BaselineKernel::new().dot_product_f32(&row_buf, act.input);
+                }
+                Ok(())
+            }
             _ => Err(K3Error::unsupported_tensor_quant(
                 "dory",
                 tensor_name,

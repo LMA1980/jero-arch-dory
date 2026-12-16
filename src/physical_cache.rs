@@ -9,15 +9,17 @@
 //! optional `output_scale`) once into `128-byte`-aligned `f32` storage ([`AlignedF32Vec`]).
 
 use std::borrow::Cow;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Deref;
+use std::sync::{OnceLock, RwLock};
 
 #[cfg(feature = "with-kernels")]
 use jero_core::ScratchWorkspace;
 use jero_core::{GgufArray, GgufFile, K3Error, ModelWeights, QuantType, StopCriteria, TensorView};
 #[cfg(feature = "with-kernels")]
 use jero_kernels_rvv::{
-    QuantizedActQ8, QuantizedActQ8View, RepackedWeight, gemm_repacked_f32, gemm_repacked_rows,
-    precompute_rope_inv_freq,
+    PreQuantizedInput, QuantizedActQ8, QuantizedActQ8View, RepackedWeight, gemm_repacked_f32,
+    gemm_repacked_rows, matmul_prequant_q8_parallel, precompute_rope_inv_freq,
 };
 #[cfg(not(miri))]
 use rayon::prelude::*;
@@ -70,16 +72,82 @@ const _: () = {
     assert!(align_of::<AlignedF32Block>() == 128);
 };
 
-#[cfg(not(feature = "with-kernels"))]
 #[repr(C, align(128))]
 #[derive(Debug, Clone, Copy)]
 struct RawAligned128([u8; 128]);
 
-#[cfg(not(feature = "with-kernels"))]
 impl Default for RawAligned128 {
     fn default() -> Self {
         Self([0_u8; 128])
     }
+}
+
+const MAX_CACHED_SCALE_VECTORS: usize = 2048;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ScaleCacheKey {
+    ptr: usize,
+    byte_len: usize,
+    quant: QuantType,
+    expected_len: usize,
+    fingerprint: u64,
+}
+
+#[derive(Debug, Default)]
+struct ScaleVectorCache {
+    entries: HashMap<ScaleCacheKey, AlignedF32Vec>,
+    order: VecDeque<ScaleCacheKey>,
+    hits: usize,
+}
+
+static SCALE_VECTOR_CACHE: OnceLock<RwLock<ScaleVectorCache>> = OnceLock::new();
+
+fn scale_vector_cache() -> &'static RwLock<ScaleVectorCache> {
+    SCALE_VECTOR_CACHE.get_or_init(|| RwLock::new(ScaleVectorCache::default()))
+}
+
+fn fingerprint_scale_bytes(raw: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64 ^ (raw.len() as u64);
+    for &b in &raw[..raw.len().min(64)] {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    if raw.len() > 64 {
+        for &b in &raw[raw.len() - 64..] {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    hash
+}
+
+/// Returns the number of cached 1D norm/scale vectors currently stored in `OnceLock`.
+#[must_use]
+pub fn cached_scale_vector_count() -> usize {
+    scale_vector_cache()
+        .read()
+        .map_or(0, |guard| guard.entries.len())
+}
+
+/// Returns the cumulative number of `OnceLock` 1D norm/scale vector cache hits.
+#[must_use]
+pub fn scale_cache_hits() -> usize {
+    scale_vector_cache().read().map_or(0, |guard| guard.hits)
+}
+
+#[inline]
+pub(crate) const fn is_iq_streaming_quant(quant: QuantType) -> bool {
+    matches!(
+        quant,
+        QuantType::IQ2_XXS
+            | QuantType::IQ2_XS
+            | QuantType::IQ2_S
+            | QuantType::IQ1_S
+            | QuantType::IQ1_M
+            | QuantType::IQ3_XXS
+            | QuantType::IQ3_S
+            | QuantType::IQ4_XS
+    )
 }
 
 /// Pre-decoded 1D `nGPT` scale vector backed by `128-byte`-aligned [`AlignedF32Block`] storage.
@@ -143,14 +211,40 @@ impl AlignedF32Vec {
         expected_len: usize,
     ) -> Result<Self, K3Error> {
         let view = weights.tensor(name)?;
-        let required_bytes = validate_1d_scale_view(&view, expected_len)?;
+        Self::decode_view_cached(&view, expected_len)
+    }
+
+    /// Validates, decodes, and caches a 1D `F32`/`F16`/`BF16` scale or norm tensor view in a
+    /// `OnceLock`-backed cache keyed by tensor address, byte length, format, and fingerprint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`K3Error::TensorBoundsError`] on element count or byte length mismatch, or
+    /// [`K3Error::CapabilityMismatch`] if `view.quant()` is not `F32`, `F16`, or `BF16`.
+    pub fn decode_view_cached(view: &TensorView<'_>, expected_len: usize) -> Result<Self, K3Error> {
+        let required_bytes = validate_1d_scale_view(view, expected_len)?;
         if expected_len == 0 {
             return Ok(Self::empty());
         }
 
+        let raw = &view.as_bytes()[..required_bytes];
+        let key = ScaleCacheKey {
+            ptr: raw.as_ptr() as usize,
+            byte_len: raw.len(),
+            quant: view.quant(),
+            expected_len,
+            fingerprint: fingerprint_scale_bytes(raw),
+        };
+        if let Ok(mut guard) = scale_vector_cache().write()
+            && let Some(cached) = guard.entries.get(&key)
+        {
+            let cloned = cached.clone();
+            guard.hits = guard.hits.saturating_add(1);
+            return Ok(cloned);
+        }
+
         let mut out = Self::with_zeroed_len(expected_len);
         let dst = &mut out.as_mut_f32_capacity()[..expected_len];
-        let raw = &view.as_bytes()[..required_bytes];
 
         match view.quant() {
             QuantType::F32 => {
@@ -172,6 +266,20 @@ impl AlignedF32Vec {
                 }
             }
             _ => unreachable!("validate_1d_scale_view permits only F32, F16, and BF16"),
+        }
+
+        if let Ok(mut guard) = scale_vector_cache().write()
+            && !guard.entries.contains_key(&key)
+        {
+            while guard.entries.len() >= MAX_CACHED_SCALE_VECTORS {
+                if let Some(evicted) = guard.order.pop_front() {
+                    guard.entries.remove(&evicted);
+                } else {
+                    break;
+                }
+            }
+            guard.order.push_back(key);
+            guard.entries.insert(key, out.clone());
         }
 
         Ok(out)
@@ -341,14 +449,12 @@ pub(crate) fn validate_1d_scale_view(
 #[derive(Debug, Clone)]
 pub struct DoryCachedWeight {
     #[cfg(feature = "with-kernels")]
-    inner: RepackedWeight,
+    inner: Option<RepackedWeight>,
     tensor_name: String,
     quant: QuantType,
     rows: usize,
     cols: usize,
-    #[cfg(not(feature = "with-kernels"))]
     byte_len: usize,
-    #[cfg(not(feature = "with-kernels"))]
     blocks: Vec<RawAligned128>,
 }
 
@@ -405,7 +511,28 @@ impl DoryCachedWeight {
         quant::validate_2d_dims(view, expected_rows, expected_cols)?;
 
         #[cfg(feature = "with-kernels")]
-        let inner = RepackedWeight::from_tensor(view, expected_rows, expected_cols)?;
+        let (inner, byte_len, blocks) = if is_iq_streaming_quant(view.quant()) {
+            let raw = view.as_bytes();
+            let byte_len = raw.len();
+            let mut blocks = vec![RawAligned128::default(); byte_len.div_ceil(128).max(1)];
+            // SAFETY: `RawAligned128` is `#[repr(C, align(128))]` wrapping `[u8; 128]` with zero
+            // padding; `byte_len <= blocks.len() * 128`.
+            let dst = unsafe {
+                core::slice::from_raw_parts_mut(blocks.as_mut_ptr().cast::<u8>(), byte_len)
+            };
+            dst.copy_from_slice(raw);
+            (None, byte_len, blocks)
+        } else {
+            (
+                Some(RepackedWeight::from_tensor(
+                    view,
+                    expected_rows,
+                    expected_cols,
+                )?),
+                0_usize,
+                Vec::new(),
+            )
+        };
         #[cfg(not(feature = "with-kernels"))]
         let (byte_len, blocks) = {
             let raw = view.as_bytes();
@@ -427,9 +554,7 @@ impl DoryCachedWeight {
             quant: view.quant(),
             rows: expected_rows,
             cols: expected_cols,
-            #[cfg(not(feature = "with-kernels"))]
             byte_len,
-            #[cfg(not(feature = "with-kernels"))]
             blocks,
         })
     }
@@ -450,10 +575,24 @@ impl DoryCachedWeight {
     }
 
     /// Borrows the underlying [`jero_kernels_rvv::RepackedWeight`] (`with-kernels` feature).
+    ///
+    /// # Panics
+    ///
+    /// Panics if called on a streaming `IQ*` weight matrix (`is_raw_iq() == true`).
     #[cfg(feature = "with-kernels")]
     #[must_use]
-    pub const fn repacked(&self) -> &RepackedWeight {
-        &self.inner
+    pub fn repacked(&self) -> &RepackedWeight {
+        self.inner
+            .as_ref()
+            .expect("streaming IQ* weights do not use RepackedWeight")
+    }
+
+    /// Returns `true` when this weight uses `128-byte`-aligned streaming `IQ*` backing rather than
+    /// `RepackedWeight` tiles.
+    #[cfg(feature = "with-kernels")]
+    #[must_use]
+    pub const fn is_raw_iq(&self) -> bool {
+        self.inner.is_none()
     }
 
     /// Number of output rows `N`.
@@ -478,29 +617,22 @@ impl DoryCachedWeight {
     #[must_use]
     pub fn aligned_bytes(&self) -> usize {
         #[cfg(feature = "with-kernels")]
-        {
-            self.inner.aligned_bytes()
+        if let Some(ref inner) = self.inner {
+            return inner.aligned_bytes();
         }
-        #[cfg(not(feature = "with-kernels"))]
-        {
-            self.blocks.len().saturating_mul(size_of::<RawAligned128>())
-        }
+        self.blocks.len().saturating_mul(size_of::<RawAligned128>())
     }
 
     /// Base pointer to the `128-byte`-aligned payload (`ptr as usize % 128 == 0`).
     #[must_use]
     pub fn payload_ptr(&self) -> *const u8 {
         #[cfg(feature = "with-kernels")]
-        {
-            self.inner.payload_ptr()
+        if let Some(ref inner) = self.inner {
+            return inner.payload_ptr();
         }
-        #[cfg(not(feature = "with-kernels"))]
-        {
-            self.blocks.as_ptr().cast::<u8>()
-        }
+        self.blocks.as_ptr().cast::<u8>()
     }
 
-    #[cfg(not(feature = "with-kernels"))]
     #[inline]
     pub(crate) fn as_raw_matrix(&self) -> quant::RawWeightMatrix<'_> {
         // SAFETY: `RawAligned128` has no padding and `self.byte_len <= self.blocks.len() * 128`.
@@ -542,7 +674,41 @@ impl DoryCachedWeight {
                 ),
             });
         }
-        quant::project_repacked_rows_partitioned(output, &self.inner, act, workers)
+        let Some(ref inner) = self.inner else {
+            return Err(K3Error::CapabilityMismatch {
+                architecture: "dory".to_owned(),
+                reason: format!(
+                    "streaming IQ format {:?} requires project_m1_raw_with_input",
+                    self.quant
+                ),
+            });
+        };
+        quant::project_repacked_rows_partitioned(output, inner, act, workers)
+    }
+
+    /// Evaluates single-token `M = 1` row-partitioned GEMV over streaming raw (`IQ*`) storage
+    /// using caller-supplied `M1Activation` scratch.
+    #[cfg(feature = "with-kernels")]
+    pub(crate) fn project_m1_raw_with_input(
+        &self,
+        output: &mut [f32],
+        act: &quant::M1Activation<'_>,
+        workers: usize,
+    ) -> Result<(), K3Error> {
+        if output.len() != self.rows {
+            return Err(K3Error::TensorBoundsError {
+                tensor_name: self.tensor_name.clone(),
+                offset: 0,
+                byte_len: size_of_val(output),
+                buffer_len: self.rows,
+                reason: format!(
+                    "output len {} does not match cached weight rows {}",
+                    output.len(),
+                    self.rows
+                ),
+            });
+        }
+        quant::project_raw_rows_partitioned(output, self.as_raw_matrix(), act, workers)
     }
 
     /// Evaluates single-token `M = 1` row-partitioned GEMV from scalar activation slices without
@@ -619,10 +785,19 @@ impl DoryCachedWeight {
         let workers = quant::effective_worker_count(None);
         #[cfg(feature = "with-kernels")]
         {
-            let req = QuantizedActQ8View::scratch_bytes_for_row(self.cols);
-            let mut ws = ScratchWorkspace::new(req)?;
-            let view = QuantizedActQ8View::quantize_row_in_scratch(input, &mut ws)?;
-            quant::project_repacked_rows_partitioned(output, &self.inner, &view, workers)
+            if let Some(ref inner) = self.inner {
+                let req = QuantizedActQ8View::scratch_bytes_for_row(self.cols);
+                let mut ws = ScratchWorkspace::new(req)?;
+                let view = QuantizedActQ8View::quantize_row_in_scratch(input, &mut ws)?;
+                return quant::project_repacked_rows_partitioned(output, inner, &view, workers);
+            }
+            let raw_mat = self.as_raw_matrix();
+            let act_bytes = quant::m1_act_scratch_bytes(self.cols);
+            let mut ws = ScratchWorkspace::new(act_bytes.max(128))?;
+            let scope = ws.scope();
+            let act_raw = scope.alloc_u8(act_bytes)?;
+            let act = quant::prepare_m1_activation(input, self.quant, act_raw)?;
+            quant::project_raw_rows_partitioned(output, raw_mat, &act, workers)
         }
         #[cfg(not(feature = "with-kernels"))]
         {
@@ -643,7 +818,12 @@ impl DoryCachedWeight {
     ) -> Result<(), K3Error> {
         #[cfg(feature = "with-kernels")]
         {
-            gemm_repacked_f32(output, &self.inner, input, m)
+            if let Some(ref inner) = self.inner {
+                return gemm_repacked_f32(output, inner, input, m);
+            }
+            let mut pq = PreQuantizedInput::new();
+            pq.begin_batch(m, self.cols);
+            self.project_batch_raw_iq(output, input, m, &mut pq)
         }
         #[cfg(not(feature = "with-kernels"))]
         {
@@ -689,14 +869,84 @@ impl DoryCachedWeight {
     ///
     /// Returns [`K3Error::TensorBoundsError`] if dimensions mismatch.
     #[cfg(feature = "with-kernels")]
+    fn project_batch_raw_iq(
+        &self,
+        output: &mut [f32],
+        input: &[f32],
+        m: usize,
+        prequant: &mut PreQuantizedInput,
+    ) -> Result<(), K3Error> {
+        if m == 0
+            || input.len() != m.saturating_mul(self.cols)
+            || output.len() != m.saturating_mul(self.rows)
+        {
+            return Err(K3Error::TensorBoundsError {
+                tensor_name: self.tensor_name.clone(),
+                offset: 0,
+                byte_len: size_of_val(output),
+                buffer_len: m.saturating_mul(self.rows).saturating_mul(size_of::<f32>()),
+                reason: format!(
+                    "streaming IQ batched GEMM mismatch: m={m}, rows={}, cols={}, in={}, out={}",
+                    self.rows,
+                    self.cols,
+                    input.len(),
+                    output.len()
+                ),
+            });
+        }
+        let raw_mat = self.as_raw_matrix();
+        let shape_2d = [self.cols, self.rows];
+        let view =
+            TensorView::from_bytes(&self.tensor_name, self.quant, &shape_2d, 0, raw_mat.raw)?;
+        #[cfg(not(miri))]
+        {
+            matmul_prequant_q8_parallel(output, &view, input, prequant, m)
+        }
+        #[cfg(miri)]
+        {
+            let _ = prequant;
+            let workers = quant::effective_worker_count(None);
+            let act_bytes = quant::m1_act_scratch_bytes(self.cols);
+            let mut ws = ScratchWorkspace::new(act_bytes.max(128))?;
+            for r in 0..m {
+                ws.reset();
+                let scope = ws.scope();
+                let act_raw = scope.alloc_u8(act_bytes)?;
+                let x_row = &input[r * self.cols..(r + 1) * self.cols];
+                let y_row = &mut output[r * self.rows..(r + 1) * self.rows];
+                let act = quant::prepare_m1_activation(x_row, self.quant, act_raw)?;
+                quant::project_raw_rows_partitioned(y_row, raw_mat, &act, workers)?;
+            }
+            Ok(())
+        }
+    }
+
+    /// Evaluates batched multi-token GEMM (`[M, cols] x [rows, cols]^T -> [M, rows]`) using
+    /// pre-quantized `QuantizedActQ8` activations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`K3Error::CapabilityMismatch`] when called on streaming `IQ*` weights (use
+    /// [`Self::project_batch_with_prequant`] instead), or [`K3Error::TensorBoundsError`] on
+    /// dimension mismatch.
+    #[cfg(feature = "with-kernels")]
     pub fn project_batch_act(
         &self,
         output: &mut [f32],
         act: &QuantizedActQ8,
     ) -> Result<(), K3Error> {
+        let Some(ref inner) = self.inner else {
+            return Err(K3Error::CapabilityMismatch {
+                architecture: "dory".to_owned(),
+                reason: format!(
+                    "streaming IQ format {:?} requires project_batch_with_prequant",
+                    self.quant
+                ),
+            });
+        };
         #[cfg(not(miri))]
         let m = act.m();
-        let rows = self.inner.rows();
+        let rows = inner.rows();
         #[cfg(not(miri))]
         if rows >= 32 && m >= 1 && output.len() == m.saturating_mul(rows) {
             let workers = quant::effective_worker_count(None);
@@ -709,7 +959,7 @@ impl DoryCachedWeight {
                                 let start = chunk_idx * chunk_rows;
                                 gemm_repacked_rows(
                                     out_chunk,
-                                    &self.inner,
+                                    inner,
                                     act,
                                     start..start + out_chunk.len(),
                                 )
@@ -728,7 +978,7 @@ impl DoryCachedWeight {
                             let end = (start + chunk_rows).min(rows);
                             let sub_n = end - start;
                             let sub_out = &mut tmp[..m * sub_n];
-                            gemm_repacked_rows(sub_out, &self.inner, act, start..end)?;
+                            gemm_repacked_rows(sub_out, inner, act, start..end)?;
                             for row_m in 0..m {
                                 // SAFETY: `[start..end)` is disjoint across `chunk_idx` tasks.
                                 unsafe {
@@ -746,7 +996,28 @@ impl DoryCachedWeight {
                 }
             }
         }
-        gemm_repacked_rows(output, &self.inner, act, 0..rows)
+        gemm_repacked_rows(output, inner, act, 0..rows)
+    }
+
+    /// Evaluates batched multi-token GEMM (`[M, cols] x [rows, cols]^T -> [M, rows]`) reusing
+    /// either `act`'s `QuantizedActQ8` (for `RepackedWeight`) or `prequant` (`PreQuantizedInput`)
+    /// when `self` uses streaming `IQ*` backing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`K3Error::TensorBoundsError`] if dimensions mismatch.
+    #[cfg(feature = "with-kernels")]
+    pub fn project_batch_with_prequant(
+        &self,
+        output: &mut [f32],
+        act: &DoryBatchAct,
+        prequant: &mut PreQuantizedInput,
+    ) -> Result<(), K3Error> {
+        if self.inner.is_some() {
+            self.project_batch_act(output, &act.inner)
+        } else {
+            self.project_batch_raw_iq(output, &act.raw_f32, act.m, prequant)
+        }
     }
 
     /// Evaluates batched multi-token GEMM (`[M, cols] x [rows, cols]^T -> [M, rows]`) from a
@@ -763,7 +1034,12 @@ impl DoryCachedWeight {
     ) -> Result<(), K3Error> {
         #[cfg(feature = "with-kernels")]
         {
-            self.project_batch_act(output, &act.inner)
+            if self.inner.is_some() {
+                return self.project_batch_act(output, &act.inner);
+            }
+            let mut pq = PreQuantizedInput::new();
+            pq.begin_batch(act.m, act.k);
+            self.project_batch_raw_iq(output, &act.raw_f32, act.m, &mut pq)
         }
         #[cfg(not(feature = "with-kernels"))]
         {
@@ -774,14 +1050,16 @@ impl DoryCachedWeight {
 
 /// Reusable batched `[M, K]` activation scratch container shared across sibling GEMM projections.
 ///
-/// Under `with-kernels`, wraps `QuantizedActQ8` (`quantize_into`) so sibling projections (`Wq`, `Wk`,
-/// `Wv`, `Wgate` or `Wup`, `Wgate`) quantize activations once per sub-layer while reusing heap
-/// allocations across layers. Under `--no-default-features`, retains validated row-major `f32`
-/// activations for uniform batched execution.
+/// Under `with-kernels`, wraps `QuantizedActQ8` (`quantize_into`) and raw `f32` activation copy
+/// so sibling projections (`Wq`, `Wk`, `Wv`, `Wgate` or `Wup`, `Wgate`) quantize activations once
+/// per sub-layer while reusing heap allocations across layers. Under `--no-default-features`,
+/// retains validated row-major `f32` activations for uniform batched execution.
 #[derive(Debug, Clone, Default)]
 pub struct DoryBatchAct {
     #[cfg(feature = "with-kernels")]
     inner: QuantizedActQ8,
+    #[cfg(feature = "with-kernels")]
+    raw_f32: Vec<f32>,
     #[cfg(not(feature = "with-kernels"))]
     raw: Vec<f32>,
     m: usize,
@@ -795,6 +1073,8 @@ impl DoryBatchAct {
         Self {
             #[cfg(feature = "with-kernels")]
             inner: QuantizedActQ8::new(),
+            #[cfg(feature = "with-kernels")]
+            raw_f32: Vec::new(),
             #[cfg(not(feature = "with-kernels"))]
             raw: Vec::new(),
             m: 0,
@@ -829,6 +1109,8 @@ impl DoryBatchAct {
         }
         #[cfg(feature = "with-kernels")]
         {
+            self.raw_f32.clear();
+            self.raw_f32.extend_from_slice(act);
             self.inner.quantize_into(act, m, k)?;
         }
         #[cfg(not(feature = "with-kernels"))]
