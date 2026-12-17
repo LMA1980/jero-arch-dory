@@ -17,6 +17,7 @@
 //! - `OnceLock`-cached 1D norms/scales, 8 `IQ*` quantization admission, and shared
 //!   [`PreQuantizedInput`] / [`DoryBatchAct`] batched prefill projections.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -26,6 +27,8 @@ use jero_core::{
 };
 #[cfg(feature = "with-kernels")]
 use jero_kernels_rvv::PreQuantizedInput;
+#[cfg(not(miri))]
+use rayon::prelude::*;
 
 use crate::physical_cache::{AlignedF32Vec, DoryBatchAct, DoryCachedWeight};
 use crate::quant;
@@ -1130,7 +1133,12 @@ fn build_inkling2_cache(
             )?;
             let exp_probs_b = decode_1d_opt(
                 weights,
-                &[format!("blk.{il}.ffn_exp_probs_b.bias")],
+                &[
+                    format!("blk.{il}.ffn_exp_probs_b.bias"),
+                    format!("blk.{il}.exp_probs_b.bias"),
+                    format!("blk.{il}.ffn_exp_probs_b"),
+                    format!("blk.{il}.exp_probs_b"),
+                ],
                 recipe.num_experts as usize,
             )?;
             let gu_name = format!("blk.{il}.ffn_gate_up_exps.weight");
@@ -1331,6 +1339,125 @@ impl ShortconvHistory {
 static INKLING2_CONV_STATES: std::sync::LazyLock<Mutex<HashMap<ConvStateKey, ShortconvHistory>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
+#[derive(Default)]
+struct ProjScratch {
+    batch_act: DoryBatchAct,
+    #[cfg(feature = "with-kernels")]
+    prequant: PreQuantizedInput,
+}
+
+#[derive(Default)]
+struct MixScratch {
+    out: Vec<f32>,
+    normed: Vec<f32>,
+    logits: Vec<f32>,
+}
+
+#[derive(Default)]
+struct LoopControlScratch {
+    gate_in: Vec<f32>,
+    h: Vec<f32>,
+    gain: Vec<f32>,
+    forget: Vec<f32>,
+}
+
+#[derive(Default)]
+struct AttnScratch {
+    q_buf: Vec<f32>,
+    k_buf: Vec<f32>,
+    v_buf: Vec<f32>,
+    r_buf: Vec<f32>,
+    sink_buf: Vec<f32>,
+    gate_buf: Vec<f32>,
+    k_dyn_buf: Vec<f32>,
+    v_dyn_buf: Vec<f32>,
+    attn_heads_out: Vec<f32>,
+    attn_scores: Vec<f32>,
+}
+
+#[derive(Default)]
+struct MoeScratch {
+    router: Vec<f32>,
+    x_e: Vec<f32>,
+    g_e: Vec<f32>,
+    u_e: Vec<f32>,
+    gu_e: Vec<f32>,
+    d_e: Vec<f32>,
+    dense_g: Vec<f32>,
+    dense_u: Vec<f32>,
+}
+
+#[derive(Default)]
+struct Inkling2Scratch {
+    cur: Vec<f32>,
+    tau: Vec<f32>,
+    prelude: Vec<f32>,
+    bank_out: Vec<f32>,
+    loop_msgs: Vec<f32>,
+    inp_sa: Vec<f32>,
+    norm_tmp: Vec<f32>,
+    inputs: [Vec<f32>; 3],
+    attn_out: Vec<f32>,
+    ffn_inp: Vec<f32>,
+    ffn_in: Vec<f32>,
+    ffn_out: Vec<f32>,
+    gate_logits: Vec<f32>,
+    msg_tmp: Vec<f32>,
+    padded_logits: Vec<f32>,
+    proj: ProjScratch,
+    mix: MixScratch,
+    ctrl: LoopControlScratch,
+    attn: AttnScratch,
+    moe: MoeScratch,
+}
+
+thread_local! {
+    static INKLING2_SCRATCH: RefCell<Inkling2Scratch> = RefCell::new(Inkling2Scratch::default());
+}
+
+struct Inkling2ScratchGuard(Option<Inkling2Scratch>);
+
+impl Inkling2ScratchGuard {
+    fn acquire() -> Self {
+        let taken = INKLING2_SCRATCH.with(|cell| {
+            cell.try_borrow_mut()
+                .map(|mut guard| std::mem::take(&mut *guard))
+                .unwrap_or_default()
+        });
+        Self(Some(taken))
+    }
+
+    fn get_mut(&mut self) -> &mut Inkling2Scratch {
+        self.0
+            .as_mut()
+            .expect("Inkling2ScratchGuard always holds scratch until drop")
+    }
+}
+
+impl Drop for Inkling2ScratchGuard {
+    fn drop(&mut self) {
+        if let Some(ws) = self.0.take() {
+            INKLING2_SCRATCH.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    *guard = ws;
+                }
+            });
+        }
+    }
+}
+
+#[inline]
+fn resize_zeroed(buf: &mut Vec<f32>, len: usize) {
+    buf.clear();
+    buf.resize(len, 0.0_f32);
+}
+
+#[inline]
+fn copy_into(dst: &mut Vec<f32>, src: &[f32]) {
+    dst.clear();
+    dst.extend_from_slice(src);
+}
+
 #[inline]
 fn sigmoid_f32(x: f32) -> f32 {
     if x <= -20.0 {
@@ -1404,32 +1531,33 @@ fn l2_norm_copy_into(dst: &mut [f32], src: &[f32], eps: f32) {
     }
 }
 
-/// Depth attention residual `mix(blocks, cur, query)` producing `[m, n_queries * dim]`.
-fn mix_depth_residuals(
+/// Depth attention residual `mix(blocks, cur, query)` writing `[m, n_queries * dim]` into `mix.out`.
+fn mix_depth_residuals_into(
     blocks: &[Vec<f32>],
     cur: &[f32],
     query: &[f32],
     n_queries: usize,
     m: usize,
     dim: usize,
-) -> Vec<f32> {
+    mix: &mut MixScratch,
+) {
     let n_states = blocks.len() + 1;
     #[expect(clippy::cast_precision_loss, reason = "dim fits cleanly in f32")]
     let inv_sqrt_d = 1.0_f32 / (dim as f32).sqrt();
-    let mut out = vec![0.0_f32; m * n_queries * dim];
-    let mut normed_states = vec![0.0_f32; n_states * dim];
-    let mut logits = vec![0.0_f32; n_states];
+    resize_zeroed(&mut mix.out, m * n_queries * dim);
+    resize_zeroed(&mut mix.normed, n_states * dim);
+    resize_zeroed(&mut mix.logits, n_states);
 
     for t in 0..m {
         for (idx, blk) in blocks.iter().rev().enumerate() {
             l2_norm_copy_into(
-                &mut normed_states[idx * dim..(idx + 1) * dim],
+                &mut mix.normed[idx * dim..(idx + 1) * dim],
                 &blk[t * dim..(t + 1) * dim],
                 DEFAULT_EPS,
             );
         }
         l2_norm_copy_into(
-            &mut normed_states[(n_states - 1) * dim..n_states * dim],
+            &mut mix.normed[(n_states - 1) * dim..n_states * dim],
             &cur[t * dim..(t + 1) * dim],
             DEFAULT_EPS,
         );
@@ -1438,14 +1566,14 @@ fn mix_depth_residuals(
             let q_vec = &query[q * dim..(q + 1) * dim];
             let mut max_l = f32::NEG_INFINITY;
             for s in 0..n_states {
-                let st = &normed_states[s * dim..(s + 1) * dim];
+                let st = &mix.normed[s * dim..(s + 1) * dim];
                 let score: f32 =
                     st.iter().zip(q_vec).map(|(&a, &b)| a * b).sum::<f32>() * inv_sqrt_d;
-                logits[s] = score;
+                mix.logits[s] = score;
                 max_l = max_l.max(score);
             }
             let mut sum_e = 0.0_f32;
-            for l in &mut logits {
+            for l in &mut mix.logits {
                 *l = (*l - max_l).exp();
                 sum_e += *l;
             }
@@ -1454,17 +1582,16 @@ fn mix_depth_residuals(
             } else {
                 0.0_f32
             };
-            let dst = &mut out[(t * n_queries + q) * dim..(t * n_queries + q + 1) * dim];
-            for (s, &w) in logits.iter().enumerate() {
+            let dst = &mut mix.out[(t * n_queries + q) * dim..(t * n_queries + q + 1) * dim];
+            for (s, &w) in mix.logits.iter().enumerate() {
                 let prob = w * inv_sum;
-                let st = &normed_states[s * dim..(s + 1) * dim];
+                let st = &mix.normed[s * dim..(s + 1) * dim];
                 for (d_slot, &sv) in dst.iter_mut().zip(st) {
                     *d_slot += prob * sv;
                 }
             }
         }
     }
-    out
 }
 
 fn project_cached(
@@ -1472,25 +1599,24 @@ fn project_cached(
     out: &mut [f32],
     inp: &[f32],
     m: usize,
-    batch_act: &mut DoryBatchAct,
-    #[cfg(feature = "with-kernels")] prequant: &mut PreQuantizedInput,
+    proj: &mut ProjScratch,
     reuse_act: bool,
 ) -> Result<(), K3Error> {
     if m == 1 {
         return w.project_f32(out, inp);
     }
     if !reuse_act {
-        batch_act.prepare_into(inp, m, w.cols())?;
+        proj.batch_act.prepare_into(inp, m, w.cols())?;
         #[cfg(feature = "with-kernels")]
-        prequant.begin_batch(m, w.cols());
+        proj.prequant.begin_batch(m, w.cols());
     }
     #[cfg(feature = "with-kernels")]
     {
-        w.project_batch_with_prequant(out, batch_act, prequant)
+        w.project_batch_with_prequant(out, &proj.batch_act, &mut proj.prequant)
     }
     #[cfg(not(feature = "with-kernels"))]
     {
-        w.project_batch_prepared(out, batch_act)
+        w.project_batch_prepared(out, &proj.batch_act)
     }
 }
 
@@ -1633,27 +1759,36 @@ impl Inkling2Recipe {
         let mut kv_view = KvCacheView::new(kv_cache, kv_geom)?;
 
         let embd_view = weights.tensor("token_embd.weight")?;
-        let mut cur = vec![0.0_f32; m * hidden];
+        let mut scratch_guard = Inkling2ScratchGuard::acquire();
+        let ws = scratch_guard.get_mut();
+        resize_zeroed(&mut ws.cur, m * hidden);
         for (t, &tok) in tokens.iter().enumerate() {
             quant::dequantize_row_to_f32(
                 &embd_view,
                 tok as usize,
                 hidden,
-                &mut cur[t * hidden..(t + 1) * hidden],
+                &mut ws.cur[t * hidden..(t + 1) * hidden],
             )?;
         }
         if let Some(ref tn) = cache.tok_norm {
-            let src = cur.clone();
-            rmsnorm_rows(&mut cur, &src, tn.as_slice(), m, hidden, self.rms_eps);
+            copy_into(&mut ws.norm_tmp, &ws.cur);
+            rmsnorm_rows(
+                &mut ws.cur,
+                &ws.norm_tmp,
+                tn.as_slice(),
+                m,
+                hidden,
+                self.rms_eps,
+            );
         }
 
-        let mut tau = vec![1.0_f32; m];
+        resize_zeroed(&mut ws.tau, m);
         #[expect(
             clippy::cast_precision_loss,
             reason = "positions and floor fit cleanly in f32"
         )]
         let floor_f = self.log_scale_floor.max(1) as f32;
-        for (t, slot) in tau.iter_mut().enumerate() {
+        for (t, slot) in ws.tau.iter_mut().enumerate() {
             #[expect(clippy::cast_precision_loss, reason = "position fits cleanly in f32")]
             let ratio = ((start_pos + t + 1) as f32 / floor_f).max(1.0);
             *slot = 1.0_f32 + self.log_scale_alpha * ratio.ln();
@@ -1674,10 +1809,6 @@ impl Inkling2Recipe {
         let conv_hist = conv_guard.entry(state_key).or_default();
         conv_hist.ensure_and_reset(n_slots, conv_channels, n_conv - 1, start_pos == 0);
 
-        let mut batch_act = DoryBatchAct::new();
-        #[cfg(feature = "with-kernels")]
-        let mut prequant = PreQuantizedInput::new();
-
         let mut blocks: Vec<Vec<f32>> = Vec::new();
         let n_phys = self.num_layers as usize;
         let is_loop = self.architecture == "inkling2_loop" && self.loop_end > self.loop_start;
@@ -1695,36 +1826,31 @@ impl Inkling2Recipe {
                 0,
                 start_pos,
                 m,
-                &tau,
                 layer_w,
                 weights,
-                &mut cur,
                 &mut blocks,
-                None,
-                None,
+                false,
+                false,
                 &mut kv_view,
                 conv_hist,
-                &mut batch_act,
-                #[cfg(feature = "with-kernels")]
-                &mut prequant,
+                ws,
             )?;
         }
 
         if is_loop {
             let core_start = self.loop_start as usize;
             let core_end = self.loop_end as usize;
-            let prelude = cur.clone();
+            copy_into(&mut ws.prelude, &ws.cur);
             let prelude_blocks = blocks.clone();
 
             for pass in 0..self.loop_count {
                 let mut bank: Vec<Vec<f32>> = Vec::new();
-                let mut bank_out = Vec::new();
                 if pass > 0 {
                     if blocks.len() > prelude_blocks.len() + 1 {
                         bank = blocks[prelude_blocks.len() + 1..].to_vec();
                     }
-                    bank_out = std::mem::take(&mut cur);
-                    cur.clone_from(&prelude);
+                    copy_into(&mut ws.bank_out, &ws.cur);
+                    copy_into(&mut ws.cur, &ws.prelude);
                     blocks.clone_from(&prelude_blocks);
                 }
 
@@ -1736,14 +1862,23 @@ impl Inkling2Recipe {
                     .skip(core_start)
                 {
                     let slot = self.cache_slot_for(pass, ip);
-                    let loop_msgs = if pass > 0
+                    let has_loop_msgs = if pass > 0
                         && let Some(ref msg_q) = layer_w.loop_msg_query
                     {
-                        Some(mix_depth_residuals(&bank, &bank_out, msg_q, 4, m, hidden))
+                        mix_depth_residuals_into(
+                            &bank,
+                            &ws.bank_out,
+                            msg_q,
+                            4,
+                            m,
+                            hidden,
+                            &mut ws.mix,
+                        );
+                        copy_into(&mut ws.loop_msgs, &ws.mix.out);
+                        true
                     } else {
-                        None
+                        false
                     };
-                    let step_prev = (pass > 0).then_some(bank_out.as_slice());
                     self.execute_single_layer(
                         ip,
                         ip,
@@ -1751,18 +1886,14 @@ impl Inkling2Recipe {
                         pass,
                         start_pos,
                         m,
-                        &tau,
                         layer_w,
                         weights,
-                        &mut cur,
                         &mut blocks,
-                        loop_msgs.as_deref(),
-                        step_prev,
+                        has_loop_msgs,
+                        pass > 0,
                         &mut kv_view,
                         conv_hist,
-                        &mut batch_act,
-                        #[cfg(feature = "with-kernels")]
-                        &mut prequant,
+                        ws,
                     )?;
                 }
             }
@@ -1775,18 +1906,14 @@ impl Inkling2Recipe {
                     0,
                     start_pos,
                     m,
-                    &tau,
                     layer_w,
                     weights,
-                    &mut cur,
                     &mut blocks,
-                    None,
-                    None,
+                    false,
+                    false,
                     &mut kv_view,
                     conv_hist,
-                    &mut batch_act,
-                    #[cfg(feature = "with-kernels")]
-                    &mut prequant,
+                    ws,
                 )?;
             }
         }
@@ -1796,36 +1923,46 @@ impl Inkling2Recipe {
         }
 
         let last_start = (m - 1) * hidden;
-        let last_cur = &cur[last_start..last_start + hidden];
-        let mut final_in = if let Some(ref rq) = cache.output_res_query {
+        if let Some(ref rq) = cache.output_res_query {
             let last_blocks: Vec<Vec<f32>> = blocks
                 .iter()
                 .map(|b| b[last_start..last_start + hidden].to_vec())
                 .collect();
-            mix_depth_residuals(&last_blocks, last_cur, rq, 1, 1, hidden)
+            mix_depth_residuals_into(
+                &last_blocks,
+                &ws.cur[last_start..last_start + hidden],
+                rq,
+                1,
+                1,
+                hidden,
+                &mut ws.mix,
+            );
+            copy_into(&mut ws.norm_tmp, &ws.mix.out);
         } else {
-            last_cur.to_vec()
-        };
-        let norm_src = final_in.clone();
+            copy_into(&mut ws.norm_tmp, &ws.cur[last_start..last_start + hidden]);
+        }
+        resize_zeroed(&mut ws.ffn_out, hidden);
         rmsnorm_rows(
-            &mut final_in,
-            &norm_src,
+            &mut ws.ffn_out,
+            &ws.norm_tmp,
             cache.output_norm.as_slice(),
             1,
             hidden,
             self.rms_eps,
         );
 
-        let mut padded_logits = vec![0.0_f32; self.vocab_size_padded];
-        cache.lm_head.project_f32(&mut padded_logits, &final_in)?;
+        resize_zeroed(&mut ws.padded_logits, self.vocab_size_padded);
+        cache
+            .lm_head
+            .project_f32(&mut ws.padded_logits, &ws.ffn_out)?;
         if self.final_logit_softcapping > 0.0 {
             let cap = self.final_logit_softcapping;
-            for v in &mut padded_logits[..self.vocab_size_unpadded] {
+            for v in &mut ws.padded_logits[..self.vocab_size_unpadded] {
                 *v = cap * (*v / cap).tanh();
             }
         }
         logits_out[..self.vocab_size_unpadded]
-            .copy_from_slice(&padded_logits[..self.vocab_size_unpadded]);
+            .copy_from_slice(&ws.padded_logits[..self.vocab_size_unpadded]);
         if logits_out.len() > self.vocab_size_unpadded {
             logits_out[self.vocab_size_unpadded..].fill(0.0);
         }
@@ -1846,17 +1983,14 @@ impl Inkling2Recipe {
         pass: u32,
         start_pos: usize,
         m: usize,
-        tau: &[f32],
         lw: &Inkling2LayerCache,
         weights: &dyn ModelWeights,
-        cur: &mut Vec<f32>,
         blocks: &mut Vec<Vec<f32>>,
-        loop_messages: Option<&[f32]>,
-        step_prev: Option<&[f32]>,
+        has_loop_msgs: bool,
+        has_step_prev: bool,
         kv_view: &mut KvCacheView<'_>,
         conv_hist: &mut ShortconvHistory,
-        batch_act: &mut DoryBatchAct,
-        #[cfg(feature = "with-kernels")] prequant: &mut PreQuantizedInput,
+        ws: &mut Inkling2Scratch,
     ) -> Result<(), K3Error> {
         let hidden = self.hidden_dim as usize;
         let n_heads = self.num_heads as usize;
@@ -1866,83 +2000,98 @@ impl Inkling2Recipe {
         let kv_dim = n_kv * head_dim;
         let n_conv = self.shortconv_l_cache as usize;
         let n_rel = self.relative_length as usize;
-        let inp_sa = cur.clone();
+        copy_into(&mut ws.inp_sa, &ws.cur);
 
-        let mut inputs = [cur.clone(), cur.clone(), cur.clone()];
+        for inp_j in &mut ws.inputs {
+            copy_into(inp_j, &ws.cur);
+        }
         if let Some(ref rq) = lw.attn_res_query {
-            let mixed = mix_depth_residuals(blocks, cur, rq, lw.attn_res_n_queries, m, hidden);
+            mix_depth_residuals_into(
+                blocks,
+                &ws.cur,
+                rq,
+                lw.attn_res_n_queries,
+                m,
+                hidden,
+                &mut ws.mix,
+            );
             let nq = lw.attn_res_n_queries;
-            for (j, inp_j) in inputs.iter_mut().enumerate() {
+            for (j, inp_j) in ws.inputs.iter_mut().enumerate() {
                 let src_q = if lw.is_swa || nq < 3 { 0 } else { j };
                 for t in 0..m {
                     let s_off = (t * nq + src_q) * hidden;
                     inp_j[t * hidden..(t + 1) * hidden]
-                        .copy_from_slice(&mixed[s_off..s_off + hidden]);
+                        .copy_from_slice(&ws.mix.out[s_off..s_off + hidden]);
                 }
             }
         }
 
-        if let (Some(msgs), Some(ctrls)) = (loop_messages, lw.loop_ctrls.as_ref()) {
-            for j in 0..3 {
-                let mut msg_j = vec![0.0_f32; m * hidden];
+        if has_loop_msgs && let Some(ctrls) = lw.loop_ctrls.as_ref() {
+            for (j, inp_j) in ws.inputs.iter_mut().enumerate() {
+                resize_zeroed(&mut ws.msg_tmp, m * hidden);
                 for t in 0..m {
                     let m_off = (t * 4 + j) * hidden;
-                    msg_j[t * hidden..(t + 1) * hidden]
-                        .copy_from_slice(&msgs[m_off..m_off + hidden]);
+                    ws.msg_tmp[t * hidden..(t + 1) * hidden]
+                        .copy_from_slice(&ws.loop_msgs[m_off..m_off + hidden]);
                 }
                 apply_loop_control(
-                    &mut inputs[j],
-                    &msg_j,
+                    inp_j,
+                    &ws.msg_tmp,
                     &ctrls[j],
                     m,
                     hidden,
-                    batch_act,
-                    #[cfg(feature = "with-kernels")]
-                    prequant,
+                    &mut ws.ctrl,
+                    &mut ws.proj,
                 )?;
             }
         } else if pass > 0
-            && let (Some(prev), Some(step_pair)) = (step_prev, lw.step_gates.get(&pass))
+            && has_step_prev
+            && let Some(step_pair) = lw.step_gates.get(&pass)
             && let Some(ref gate_w) = step_pair.attn_gate
         {
-            let mut gate_logits = vec![0.0_f32; m * hidden];
+            resize_zeroed(&mut ws.gate_logits, m * hidden);
             project_cached(
                 gate_w,
-                &mut gate_logits,
-                &inputs[0],
+                &mut ws.gate_logits,
+                &ws.inputs[0],
                 m,
-                batch_act,
-                #[cfg(feature = "with-kernels")]
-                prequant,
+                &mut ws.proj,
                 false,
             )?;
-            for (idx, g_val) in gate_logits.iter().enumerate() {
+            for (idx, g_val) in ws.gate_logits.iter().enumerate() {
                 let alpha = sigmoid_f32(*g_val);
-                let mixed = alpha * inputs[0][idx] + (1.0 - alpha) * prev[idx];
-                inputs[0][idx] = mixed;
-                inputs[1][idx] = mixed;
-                inputs[2][idx] = mixed;
+                let mixed = alpha * ws.inputs[0][idx] + (1.0 - alpha) * ws.bank_out[idx];
+                ws.inputs[0][idx] = mixed;
+                ws.inputs[1][idx] = mixed;
+                ws.inputs[2][idx] = mixed;
             }
         }
 
         if lw.is_swa {
             if let Some(ref an) = lw.attn_norm {
-                if loop_messages.is_some() {
-                    for inp_j in &mut inputs {
-                        let s = inp_j.clone();
-                        rmsnorm_rows(inp_j, &s, an.as_slice(), m, hidden, self.rms_eps);
+                if has_loop_msgs {
+                    for inp_j in &mut ws.inputs {
+                        copy_into(&mut ws.norm_tmp, inp_j);
+                        rmsnorm_rows(inp_j, &ws.norm_tmp, an.as_slice(), m, hidden, self.rms_eps);
                     }
                 } else {
-                    let (head, tail) = inputs.split_at_mut(1);
-                    let s = head[0].clone();
-                    rmsnorm_rows(&mut head[0], &s, an.as_slice(), m, hidden, self.rms_eps);
+                    let (head, tail) = ws.inputs.split_at_mut(1);
+                    copy_into(&mut ws.norm_tmp, &head[0]);
+                    rmsnorm_rows(
+                        &mut head[0],
+                        &ws.norm_tmp,
+                        an.as_slice(),
+                        m,
+                        hidden,
+                        self.rms_eps,
+                    );
                     for dst in tail {
                         dst.copy_from_slice(&head[0]);
                     }
                 }
             }
         } else {
-            let (q_slice, kv_slice) = inputs.split_at_mut(1);
+            let (q_slice, kv_slice) = ws.inputs.split_at_mut(1);
             let (k_slice, v_slice) = kv_slice.split_at_mut(1);
             for (inp_j, norm_opt) in [
                 (
@@ -1959,124 +2108,108 @@ impl Inkling2Recipe {
                 ),
             ] {
                 if let Some(nw) = norm_opt {
-                    let s = inp_j.clone();
-                    rmsnorm_rows(inp_j, &s, nw.as_slice(), m, hidden, self.rms_eps);
+                    copy_into(&mut ws.norm_tmp, inp_j);
+                    rmsnorm_rows(inp_j, &ws.norm_tmp, nw.as_slice(), m, hidden, self.rms_eps);
                 }
             }
         }
 
-        let mut q_buf = vec![0.0_f32; m * q_dim];
-        let mut k_buf = vec![0.0_f32; m * kv_dim];
-        let mut v_buf = vec![0.0_f32; m * kv_dim];
-        let mut r_buf = vec![0.0_f32; m * n_rel * n_heads];
-        let mut sink_buf = vec![0.0_f32; m * n_heads];
-        let mut gate_buf = vec![0.0_f32; m * q_dim];
+        resize_zeroed(&mut ws.attn.q_buf, m * q_dim);
+        resize_zeroed(&mut ws.attn.k_buf, m * kv_dim);
+        resize_zeroed(&mut ws.attn.v_buf, m * kv_dim);
+        resize_zeroed(&mut ws.attn.r_buf, m * n_rel * n_heads);
+        resize_zeroed(&mut ws.attn.sink_buf, m * n_heads);
+        resize_zeroed(&mut ws.attn.gate_buf, m * q_dim);
 
         // Share activation quantization when inputs[0..2] coincide (SWA unlooped), or quantize per distinct input.
-        let same_01 = lw.is_swa && loop_messages.is_none();
+        let same_01 = lw.is_swa && !has_loop_msgs;
         project_cached(
             &lw.wq,
-            &mut q_buf,
-            &inputs[0],
+            &mut ws.attn.q_buf,
+            &ws.inputs[0],
             m,
-            batch_act,
-            #[cfg(feature = "with-kernels")]
-            prequant,
+            &mut ws.proj,
             false,
         )?;
         if let Some(ref wrel) = lw.attn_rel {
             project_cached(
                 wrel,
-                &mut r_buf,
-                &inputs[0],
+                &mut ws.attn.r_buf,
+                &ws.inputs[0],
                 m,
-                batch_act,
-                #[cfg(feature = "with-kernels")]
-                prequant,
+                &mut ws.proj,
                 true,
             )?;
         }
         if let Some(ref wsink) = lw.attn_sink_proj {
             project_cached(
                 wsink,
-                &mut sink_buf,
-                &inputs[0],
+                &mut ws.attn.sink_buf,
+                &ws.inputs[0],
                 m,
-                batch_act,
-                #[cfg(feature = "with-kernels")]
-                prequant,
+                &mut ws.proj,
                 true,
             )?;
         }
         if let Some(ref wqg) = lw.wqkv_gate {
             project_cached(
                 wqg,
-                &mut gate_buf,
-                &inputs[0],
+                &mut ws.attn.gate_buf,
+                &ws.inputs[0],
                 m,
-                batch_act,
-                #[cfg(feature = "with-kernels")]
-                prequant,
+                &mut ws.proj,
                 true,
             )?;
         }
         project_cached(
             &lw.wk,
-            &mut k_buf,
-            &inputs[1],
+            &mut ws.attn.k_buf,
+            &ws.inputs[1],
             m,
-            batch_act,
-            #[cfg(feature = "with-kernels")]
-            prequant,
+            &mut ws.proj,
             same_01,
         )?;
-        let k_dyn = if let Some(ref wkp) = lw.attn_k_conv_proj {
-            let mut tmp = vec![0.0_f32; m * n_conv * n_kv];
+        let has_k_dyn = if let Some(ref wkp) = lw.attn_k_conv_proj {
+            resize_zeroed(&mut ws.attn.k_dyn_buf, m * n_conv * n_kv);
             project_cached(
                 wkp,
-                &mut tmp,
-                &inputs[1],
+                &mut ws.attn.k_dyn_buf,
+                &ws.inputs[1],
                 m,
-                batch_act,
-                #[cfg(feature = "with-kernels")]
-                prequant,
+                &mut ws.proj,
                 true,
             )?;
-            Some(tmp)
+            true
         } else {
-            None
+            false
         };
         project_cached(
             &lw.wv,
-            &mut v_buf,
-            &inputs[2],
+            &mut ws.attn.v_buf,
+            &ws.inputs[2],
             m,
-            batch_act,
-            #[cfg(feature = "with-kernels")]
-            prequant,
+            &mut ws.proj,
             same_01,
         )?;
-        let v_dyn = if let Some(ref wvp) = lw.attn_v_conv_proj {
-            let mut tmp = vec![0.0_f32; m * n_conv * n_kv];
+        let has_v_dyn = if let Some(ref wvp) = lw.attn_v_conv_proj {
+            resize_zeroed(&mut ws.attn.v_dyn_buf, m * n_conv * n_kv);
             project_cached(
                 wvp,
-                &mut tmp,
-                &inputs[2],
+                &mut ws.attn.v_dyn_buf,
+                &ws.inputs[2],
                 m,
-                batch_act,
-                #[cfg(feature = "with-kernels")]
-                prequant,
+                &mut ws.proj,
                 true,
             )?;
-            Some(tmp)
+            true
         } else {
-            None
+            false
         };
 
         apply_shortconv(
-            &mut k_buf,
+            &mut ws.attn.k_buf,
             &lw.attn_k_conv,
-            k_dyn.as_deref(),
+            has_k_dyn.then_some(ws.attn.k_dyn_buf.as_slice()),
             m,
             kv_dim,
             n_conv,
@@ -2086,9 +2219,9 @@ impl Inkling2Recipe {
             conv_hist,
         );
         apply_shortconv(
-            &mut v_buf,
+            &mut ws.attn.v_buf,
             &lw.attn_v_conv,
-            v_dyn.as_deref(),
+            has_v_dyn.then_some(ws.attn.v_dyn_buf.as_slice()),
             m,
             kv_dim,
             n_conv,
@@ -2099,19 +2232,19 @@ impl Inkling2Recipe {
         );
 
         clip_heads(
-            &mut q_buf,
+            &mut ws.attn.q_buf,
             lw.attn_q_clip.as_ref().map(AlignedF32Vec::as_slice),
             self.qk_clip,
             m,
             n_heads,
             head_dim,
         );
-        clip_heads(&mut k_buf, None, self.qk_clip, m, n_kv, head_dim);
-        for head_v in v_buf.chunks_exact_mut(head_dim) {
+        clip_heads(&mut ws.attn.k_buf, None, self.qk_clip, m, n_kv, head_dim);
+        for head_v in ws.attn.v_buf.chunks_exact_mut(head_dim) {
             rmsnorm_unweighted_row(head_v, self.rms_eps);
         }
         clip_heads(
-            &mut r_buf,
+            &mut ws.attn.r_buf,
             lw.attn_rel_clip.as_ref().map(AlignedF32Vec::as_slice),
             self.relative_clip,
             m,
@@ -2120,11 +2253,11 @@ impl Inkling2Recipe {
         );
 
         if !lw.is_swa {
-            for (t, &tau_t) in tau.iter().enumerate() {
-                for v in &mut q_buf[t * q_dim..(t + 1) * q_dim] {
+            for (t, &tau_t) in ws.tau.iter().enumerate() {
+                for v in &mut ws.attn.q_buf[t * q_dim..(t + 1) * q_dim] {
                     *v *= tau_t;
                 }
-                for v in &mut r_buf[t * n_rel * n_heads..(t + 1) * n_rel * n_heads] {
+                for v in &mut ws.attn.r_buf[t * n_rel * n_heads..(t + 1) * n_rel * n_heads] {
                     *v *= tau_t;
                 }
             }
@@ -2134,94 +2267,118 @@ impl Inkling2Recipe {
         {
             let (k_plane, v_plane) = kv_view.layer_kv_mut(cache_slot)?;
             let off = start_pos * kv_dim;
-            k_plane[off..off + m * kv_dim].copy_from_slice(&k_buf);
-            v_plane[off..off + m * kv_dim].copy_from_slice(&v_buf);
+            k_plane[off..off + m * kv_dim].copy_from_slice(&ws.attn.k_buf);
+            v_plane[off..off + m * kv_dim].copy_from_slice(&ws.attn.v_buf);
         }
 
         let (k_plane, v_plane) = kv_view.layer_kv(cache_slot)?;
         let gqa_group = (n_heads / n_kv).max(1);
         #[expect(clippy::cast_precision_loss, reason = "head_dim fits cleanly in f32")]
         let attn_scale = 1.0_f32 / (head_dim as f32).sqrt();
-        let mut attn_heads_out = vec![0.0_f32; m * q_dim];
-        let max_len = start_pos + m;
-        let mut scores = vec![0.0_f32; max_len];
+        resize_zeroed(&mut ws.attn.attn_heads_out, m * q_dim);
 
-        for t in 0..m {
-            let pos_q = start_pos + t;
-            let win_start = if lw.is_swa && self.sliding_window > 0 {
-                (pos_q + 1).saturating_sub(self.sliding_window as usize)
+        #[cfg(not(miri))]
+        if m * n_heads >= 8 {
+            let sw = if lw.is_swa {
+                self.sliding_window as usize
             } else {
                 0
             };
-            let attend_len = (pos_q + 1) - win_start;
-            for h in 0..n_heads {
-                let kvh = h / gqa_group;
-                let q_vec = &q_buf[t * q_dim + h * head_dim..t * q_dim + (h + 1) * head_dim];
-                let r_vec =
-                    &r_buf[t * n_heads * n_rel + h * n_rel..t * n_heads * n_rel + (h + 1) * n_rel];
-                let sink_t = sink_buf[t * n_heads + h];
-
-                let mut max_s = 0.0_f32; // includes zero sink (score 0.0)
-                for pos_k in win_start..=pos_q {
-                    let k_vec = &k_plane
-                        [pos_k * kv_dim + kvh * head_dim..pos_k * kv_dim + (kvh + 1) * head_dim];
-                    let qk: f32 = q_vec.iter().zip(k_vec).map(|(&a, &b)| a * b).sum();
-                    let dist = pos_q - pos_k;
-                    let rel_b = if let Some(ref rb) = lw.attn_rel_bias
-                        && dist < lw.attn_rel_bias_extent
-                    {
-                        let rb_col = &rb[dist * n_rel..(dist + 1) * n_rel];
-                        r_vec.iter().zip(rb_col).map(|(&a, &b)| a * b).sum::<f32>()
+            let q_buf = ws.attn.q_buf.as_slice();
+            let r_buf = ws.attn.r_buf.as_slice();
+            let sink_buf = ws.attn.sink_buf.as_slice();
+            let rel_bias = lw.attn_rel_bias.as_deref();
+            let rel_ext = lw.attn_rel_bias_extent;
+            ws.attn
+                .attn_heads_out
+                .par_chunks_exact_mut(head_dim)
+                .enumerate()
+                .for_each(|(th, out_h)| {
+                    let t = th / n_heads;
+                    let h = th % n_heads;
+                    let pos_q = start_pos + t;
+                    let win_start = if sw > 0 {
+                        (pos_q + 1).saturating_sub(sw)
                     } else {
-                        0.0_f32
+                        0
                     };
-                    let s = qk * attn_scale + (rel_b - sink_t);
-                    scores[pos_k - win_start] = s;
-                    max_s = max_s.max(s);
-                }
-
-                let mut denom = (-max_s).exp(); // exp(0 - max_s) zero sink
-                for s in &mut scores[..attend_len] {
-                    *s = (*s - max_s).exp();
-                    denom += *s;
-                }
-                let inv_d = if denom > 0.0 {
-                    1.0_f32 / denom
-                } else {
-                    0.0_f32
-                };
-                let out_h =
-                    &mut attn_heads_out[t * q_dim + h * head_dim..t * q_dim + (h + 1) * head_dim];
-                for pos_k in win_start..=pos_q {
-                    let prob = scores[pos_k - win_start] * inv_d;
-                    let v_vec = &v_plane
-                        [pos_k * kv_dim + kvh * head_dim..pos_k * kv_dim + (kvh + 1) * head_dim];
-                    for (o, &vv) in out_h.iter_mut().zip(v_vec) {
-                        *o += prob * vv;
-                    }
-                }
-            }
+                    let attend_len = (pos_q + 1) - win_start;
+                    let mut stack_scores = [0.0_f32; 2048];
+                    let mut heap_scores = if attend_len > 2048 {
+                        vec![0.0_f32; attend_len]
+                    } else {
+                        Vec::new()
+                    };
+                    let scores = if attend_len <= 2048 {
+                        &mut stack_scores[..attend_len]
+                    } else {
+                        &mut heap_scores[..attend_len]
+                    };
+                    attend_head_slice(
+                        out_h, scores, t, h, pos_q, win_start, attend_len, gqa_group, n_heads,
+                        head_dim, q_dim, kv_dim, n_rel, attn_scale, q_buf, r_buf, sink_buf,
+                        k_plane, v_plane, rel_bias, rel_ext,
+                    );
+                });
+        } else {
+            run_attention_sequential(
+                &mut ws.attn,
+                m,
+                start_pos,
+                lw.is_swa,
+                self.sliding_window as usize,
+                n_heads,
+                gqa_group,
+                head_dim,
+                q_dim,
+                kv_dim,
+                n_rel,
+                attn_scale,
+                k_plane,
+                v_plane,
+                lw.attn_rel_bias.as_deref(),
+                lw.attn_rel_bias_extent,
+            );
+        }
+        #[cfg(miri)]
+        {
+            run_attention_sequential(
+                &mut ws.attn,
+                m,
+                start_pos,
+                lw.is_swa,
+                self.sliding_window as usize,
+                n_heads,
+                gqa_group,
+                head_dim,
+                q_dim,
+                kv_dim,
+                n_rel,
+                attn_scale,
+                k_plane,
+                v_plane,
+                lw.attn_rel_bias.as_deref(),
+                lw.attn_rel_bias_extent,
+            );
         }
 
         if lw.wqkv_gate.is_some() {
-            for (o, &g) in attn_heads_out.iter_mut().zip(&gate_buf) {
+            for (o, &g) in ws.attn.attn_heads_out.iter_mut().zip(&ws.attn.gate_buf) {
                 *o *= sigmoid_f32(g);
             }
         }
 
-        let mut attn_out = vec![0.0_f32; m * hidden];
+        resize_zeroed(&mut ws.attn_out, m * hidden);
         project_cached(
             &lw.wo,
-            &mut attn_out,
-            &attn_heads_out,
+            &mut ws.attn_out,
+            &ws.attn.attn_heads_out,
             m,
-            batch_act,
-            #[cfg(feature = "with-kernels")]
-            prequant,
+            &mut ws.proj,
             false,
         )?;
         apply_shortconv(
-            &mut attn_out,
+            &mut ws.attn_out,
             &lw.attn_post_conv,
             None,
             m,
@@ -2235,61 +2392,61 @@ impl Inkling2Recipe {
 
         let block_sz = self.attn_res_block_size as usize;
         if ip % block_sz == 0 {
-            blocks.push(inp_sa);
-            *cur = attn_out;
+            blocks.push(ws.inp_sa.clone());
+            copy_into(&mut ws.cur, &ws.attn_out);
         } else {
-            for (i, v) in attn_out.iter().enumerate() {
-                cur[i] = inp_sa[i] + v;
+            for (i, v) in ws.attn_out.iter().enumerate() {
+                ws.cur[i] = ws.inp_sa[i] + v;
             }
         }
 
-        let ffn_inp = cur.clone();
-        let mut ffn_in = if let Some(ref fq) = lw.ffn_res_query {
-            mix_depth_residuals(blocks, cur, fq, 1, m, hidden)
+        copy_into(&mut ws.ffn_inp, &ws.cur);
+        if let Some(ref fq) = lw.ffn_res_query {
+            mix_depth_residuals_into(blocks, &ws.cur, fq, 1, m, hidden, &mut ws.mix);
+            copy_into(&mut ws.ffn_in, &ws.mix.out);
         } else {
-            cur.clone()
-        };
-        if let (Some(msgs), Some(ctrls)) = (loop_messages, lw.loop_ctrls.as_ref()) {
-            let mut msg_f = vec![0.0_f32; m * hidden];
+            copy_into(&mut ws.ffn_in, &ws.cur);
+        }
+        if has_loop_msgs && let Some(ctrls) = lw.loop_ctrls.as_ref() {
+            resize_zeroed(&mut ws.msg_tmp, m * hidden);
             for t in 0..m {
                 let m_off = (t * 4 + 3) * hidden;
-                msg_f[t * hidden..(t + 1) * hidden].copy_from_slice(&msgs[m_off..m_off + hidden]);
+                ws.msg_tmp[t * hidden..(t + 1) * hidden]
+                    .copy_from_slice(&ws.loop_msgs[m_off..m_off + hidden]);
             }
             apply_loop_control(
-                &mut ffn_in,
-                &msg_f,
+                &mut ws.ffn_in,
+                &ws.msg_tmp,
                 &ctrls[3],
                 m,
                 hidden,
-                batch_act,
-                #[cfg(feature = "with-kernels")]
-                prequant,
+                &mut ws.ctrl,
+                &mut ws.proj,
             )?;
         } else if pass > 0
-            && let (Some(prev), Some(step_pair)) = (step_prev, lw.step_gates.get(&pass))
+            && has_step_prev
+            && let Some(step_pair) = lw.step_gates.get(&pass)
             && let Some(ref gate_w) = step_pair.ffn_gate
         {
-            let mut gate_logits = vec![0.0_f32; m * hidden];
+            resize_zeroed(&mut ws.gate_logits, m * hidden);
             project_cached(
                 gate_w,
-                &mut gate_logits,
-                &ffn_in,
+                &mut ws.gate_logits,
+                &ws.ffn_in,
                 m,
-                batch_act,
-                #[cfg(feature = "with-kernels")]
-                prequant,
+                &mut ws.proj,
                 false,
             )?;
-            for (idx, g_val) in gate_logits.iter().enumerate() {
+            for (idx, g_val) in ws.gate_logits.iter().enumerate() {
                 let alpha = sigmoid_f32(*g_val);
-                ffn_in[idx] = alpha * ffn_in[idx] + (1.0 - alpha) * prev[idx];
+                ws.ffn_in[idx] = alpha * ws.ffn_in[idx] + (1.0 - alpha) * ws.bank_out[idx];
             }
         }
 
-        let ffn_src = ffn_in.clone();
+        copy_into(&mut ws.norm_tmp, &ws.ffn_in);
         rmsnorm_rows(
-            &mut ffn_in,
-            &ffn_src,
+            &mut ws.ffn_in,
+            &ws.norm_tmp,
             lw.ffn_norm.as_slice(),
             m,
             hidden,
@@ -2297,55 +2454,52 @@ impl Inkling2Recipe {
         );
 
         let ffn_dim = self.ffn_dim as usize;
-        let mut ffn_out = vec![0.0_f32; m * hidden];
+        resize_zeroed(&mut ws.ffn_out, m * hidden);
         match &lw.ffn {
             Inkling2FfnWeights::Dense(dense) => {
-                let mut g = vec![0.0_f32; m * ffn_dim];
-                let mut u = vec![0.0_f32; m * ffn_dim];
+                resize_zeroed(&mut ws.moe.dense_g, m * ffn_dim);
+                resize_zeroed(&mut ws.moe.dense_u, m * ffn_dim);
                 project_cached(
                     &dense.gate,
-                    &mut g,
-                    &ffn_in,
+                    &mut ws.moe.dense_g,
+                    &ws.ffn_in,
                     m,
-                    batch_act,
-                    #[cfg(feature = "with-kernels")]
-                    prequant,
+                    &mut ws.proj,
                     false,
                 )?;
                 project_cached(
                     &dense.up,
-                    &mut u,
-                    &ffn_in,
+                    &mut ws.moe.dense_u,
+                    &ws.ffn_in,
                     m,
-                    batch_act,
-                    #[cfg(feature = "with-kernels")]
-                    prequant,
+                    &mut ws.proj,
                     true,
                 )?;
-                apply_situ_inplace(&mut g, &u, self.situ_beta, self.situ_linear_beta);
+                apply_situ_inplace(
+                    &mut ws.moe.dense_g,
+                    &ws.moe.dense_u,
+                    self.situ_beta,
+                    self.situ_linear_beta,
+                );
                 project_cached(
                     &dense.down,
-                    &mut ffn_out,
-                    &g,
+                    &mut ws.ffn_out,
+                    &ws.moe.dense_g,
                     m,
-                    batch_act,
-                    #[cfg(feature = "with-kernels")]
-                    prequant,
+                    &mut ws.proj,
                     false,
                 )?;
             }
             Inkling2FfnWeights::Moe(moe) => {
                 let n_exp = self.num_experts as usize;
                 let top_k = (self.num_experts_per_tok as usize).max(1).min(n_exp);
-                let mut router = vec![0.0_f32; m * n_exp];
+                resize_zeroed(&mut ws.moe.router, m * n_exp);
                 project_cached(
                     &moe.gate_inp,
-                    &mut router,
-                    &ffn_in,
+                    &mut ws.moe.router,
+                    &ws.ffn_in,
                     m,
-                    batch_act,
-                    #[cfg(feature = "with-kernels")]
-                    prequant,
+                    &mut ws.proj,
                     false,
                 )?;
 
@@ -2368,7 +2522,7 @@ impl Inkling2Recipe {
 
                 let mut buckets: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_exp];
                 for t in 0..m {
-                    let row = &router[t * n_exp..(t + 1) * n_exp];
+                    let row = &ws.moe.router[t * n_exp..(t + 1) * n_exp];
                     let sig_scores: Vec<f32> = row.iter().map(|&v| sigmoid_f32(v)).collect();
                     let mut idx_vals: Vec<(usize, f32)> = sig_scores
                         .iter()
@@ -2404,33 +2558,34 @@ impl Inkling2Recipe {
                     if m_e == 0 {
                         continue;
                     }
-                    let mut x_e = vec![0.0_f32; m_e * hidden];
+                    resize_zeroed(&mut ws.moe.x_e, m_e * hidden);
                     for (r, &(t, _)) in tok_weights.iter().enumerate() {
-                        x_e[r * hidden..(r + 1) * hidden]
-                            .copy_from_slice(&ffn_in[t * hidden..(t + 1) * hidden]);
+                        ws.moe.x_e[r * hidden..(r + 1) * hidden]
+                            .copy_from_slice(&ws.ffn_in[t * hidden..(t + 1) * hidden]);
                     }
-                    let mut g_e = vec![0.0_f32; m_e * ffn_dim];
-                    let mut u_e = vec![0.0_f32; m_e * ffn_dim];
+                    resize_zeroed(&mut ws.moe.g_e, m_e * ffn_dim);
+                    resize_zeroed(&mut ws.moe.u_e, m_e * ffn_dim);
                     if let Some(ref gu) = gu_view {
-                        let mut gu_e = vec![0.0_f32; m_e * 2 * ffn_dim];
+                        resize_zeroed(&mut ws.moe.gu_e, m_e * 2 * ffn_dim);
                         project_sliced_expert_batch(
                             gu,
                             e,
                             n_exp,
-                            &mut gu_e,
-                            &x_e,
+                            &mut ws.moe.gu_e,
+                            &ws.moe.x_e,
                             m_e,
                             2 * ffn_dim,
                             hidden,
                             #[cfg(feature = "with-kernels")]
-                            prequant,
+                            &mut ws.proj.prequant,
                             false,
                         )?;
                         for r in 0..m_e {
-                            g_e[r * ffn_dim..(r + 1) * ffn_dim]
-                                .copy_from_slice(&gu_e[r * 2 * ffn_dim..r * 2 * ffn_dim + ffn_dim]);
-                            u_e[r * ffn_dim..(r + 1) * ffn_dim].copy_from_slice(
-                                &gu_e[r * 2 * ffn_dim + ffn_dim..(r + 1) * 2 * ffn_dim],
+                            ws.moe.g_e[r * ffn_dim..(r + 1) * ffn_dim].copy_from_slice(
+                                &ws.moe.gu_e[r * 2 * ffn_dim..r * 2 * ffn_dim + ffn_dim],
+                            );
+                            ws.moe.u_e[r * ffn_dim..(r + 1) * ffn_dim].copy_from_slice(
+                                &ws.moe.gu_e[r * 2 * ffn_dim + ffn_dim..(r + 1) * 2 * ffn_dim],
                             );
                         }
                     } else if let (Some(gv), Some(uv)) = (g_view.as_ref(), u_view.as_ref()) {
@@ -2438,26 +2593,26 @@ impl Inkling2Recipe {
                             gv,
                             e,
                             n_exp,
-                            &mut g_e,
-                            &x_e,
+                            &mut ws.moe.g_e,
+                            &ws.moe.x_e,
                             m_e,
                             ffn_dim,
                             hidden,
                             #[cfg(feature = "with-kernels")]
-                            prequant,
+                            &mut ws.proj.prequant,
                             false,
                         )?;
                         project_sliced_expert_batch(
                             uv,
                             e,
                             n_exp,
-                            &mut u_e,
-                            &x_e,
+                            &mut ws.moe.u_e,
+                            &ws.moe.x_e,
                             m_e,
                             ffn_dim,
                             hidden,
                             #[cfg(feature = "with-kernels")]
-                            prequant,
+                            &mut ws.proj.prequant,
                             true,
                         )?;
                     } else {
@@ -2468,24 +2623,29 @@ impl Inkling2Recipe {
                             ),
                         });
                     }
-                    apply_situ_inplace(&mut g_e, &u_e, self.situ_beta, self.situ_linear_beta);
-                    let mut d_e = vec![0.0_f32; m_e * hidden];
+                    apply_situ_inplace(
+                        &mut ws.moe.g_e,
+                        &ws.moe.u_e,
+                        self.situ_beta,
+                        self.situ_linear_beta,
+                    );
+                    resize_zeroed(&mut ws.moe.d_e, m_e * hidden);
                     project_sliced_expert_batch(
                         &d_view,
                         e,
                         n_exp,
-                        &mut d_e,
-                        &g_e,
+                        &mut ws.moe.d_e,
+                        &ws.moe.g_e,
                         m_e,
                         hidden,
                         ffn_dim,
                         #[cfg(feature = "with-kernels")]
-                        prequant,
+                        &mut ws.proj.prequant,
                         false,
                     )?;
                     for (r, &(t, w)) in tok_weights.iter().enumerate() {
-                        let dst = &mut ffn_out[t * hidden..(t + 1) * hidden];
-                        let src = &d_e[r * hidden..(r + 1) * hidden];
+                        let dst = &mut ws.ffn_out[t * hidden..(t + 1) * hidden];
+                        let src = &ws.moe.d_e[r * hidden..(r + 1) * hidden];
                         for (dv, &sv) in dst.iter_mut().zip(src) {
                             *dv += w * sv;
                         }
@@ -2495,7 +2655,7 @@ impl Inkling2Recipe {
         }
 
         apply_shortconv(
-            &mut ffn_out,
+            &mut ws.ffn_out,
             &lw.ffn_post_conv,
             None,
             m,
@@ -2506,10 +2666,143 @@ impl Inkling2Recipe {
             2 * kv_dim + hidden,
             conv_hist,
         );
-        for (i, v) in ffn_out.iter().enumerate() {
-            cur[i] = ffn_inp[i] + v;
+        for (i, v) in ws.ffn_out.iter().enumerate() {
+            ws.cur[i] = ws.ffn_inp[i] + v;
         }
         Ok(())
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "computes single (t, h) GQA + relative bias + sink logit head"
+)]
+#[inline]
+fn attend_head_slice(
+    out_h: &mut [f32],
+    scores: &mut [f32],
+    t: usize,
+    h: usize,
+    pos_q: usize,
+    win_start: usize,
+    attend_len: usize,
+    gqa_group: usize,
+    n_heads: usize,
+    head_dim: usize,
+    q_dim: usize,
+    kv_dim: usize,
+    n_rel: usize,
+    attn_scale: f32,
+    q_buf: &[f32],
+    r_buf: &[f32],
+    sink_buf: &[f32],
+    k_plane: &[f32],
+    v_plane: &[f32],
+    rel_bias: Option<&[f32]>,
+    rel_ext: usize,
+) {
+    let kvh = h / gqa_group;
+    let q_vec = &q_buf[t * q_dim + h * head_dim..t * q_dim + (h + 1) * head_dim];
+    let r_vec = &r_buf[t * n_heads * n_rel + h * n_rel..t * n_heads * n_rel + (h + 1) * n_rel];
+    let sink_t = sink_buf[t * n_heads + h];
+
+    let mut max_s = 0.0_f32;
+    for pos_k in win_start..=pos_q {
+        let k_vec =
+            &k_plane[pos_k * kv_dim + kvh * head_dim..pos_k * kv_dim + (kvh + 1) * head_dim];
+        let qk: f32 = q_vec.iter().zip(k_vec).map(|(&a, &b)| a * b).sum();
+        let dist = pos_q - pos_k;
+        let rel_b = if let Some(rb) = rel_bias
+            && dist < rel_ext
+        {
+            let rb_col = &rb[dist * n_rel..(dist + 1) * n_rel];
+            r_vec.iter().zip(rb_col).map(|(&a, &b)| a * b).sum::<f32>()
+        } else {
+            0.0_f32
+        };
+        let s = qk * attn_scale + (rel_b - sink_t);
+        scores[pos_k - win_start] = s;
+        max_s = max_s.max(s);
+    }
+
+    let mut denom = (-max_s).exp();
+    for s in &mut scores[..attend_len] {
+        *s = (*s - max_s).exp();
+        denom += *s;
+    }
+    let inv_d = if denom > 0.0 {
+        1.0_f32 / denom
+    } else {
+        0.0_f32
+    };
+    for pos_k in win_start..=pos_q {
+        let prob = scores[pos_k - win_start] * inv_d;
+        let v_vec =
+            &v_plane[pos_k * kv_dim + kvh * head_dim..pos_k * kv_dim + (kvh + 1) * head_dim];
+        for (o, &vv) in out_h.iter_mut().zip(v_vec) {
+            *o += prob * vv;
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "sequential GQA + relative bias + sink logit loop for small batches and Miri"
+)]
+fn run_attention_sequential(
+    attn: &mut AttnScratch,
+    m: usize,
+    start_pos: usize,
+    is_swa: bool,
+    sliding_window: usize,
+    n_heads: usize,
+    gqa_group: usize,
+    head_dim: usize,
+    q_dim: usize,
+    kv_dim: usize,
+    n_rel: usize,
+    attn_scale: f32,
+    k_plane: &[f32],
+    v_plane: &[f32],
+    rel_bias: Option<&[f32]>,
+    rel_ext: usize,
+) {
+    resize_zeroed(&mut attn.attn_scores, start_pos + m);
+    for t in 0..m {
+        let pos_q = start_pos + t;
+        let win_start = if is_swa && sliding_window > 0 {
+            (pos_q + 1).saturating_sub(sliding_window)
+        } else {
+            0
+        };
+        let attend_len = (pos_q + 1) - win_start;
+        for h in 0..n_heads {
+            let out_h =
+                &mut attn.attn_heads_out[t * q_dim + h * head_dim..t * q_dim + (h + 1) * head_dim];
+            attend_head_slice(
+                out_h,
+                &mut attn.attn_scores[..attend_len],
+                t,
+                h,
+                pos_q,
+                win_start,
+                attend_len,
+                gqa_group,
+                n_heads,
+                head_dim,
+                q_dim,
+                kv_dim,
+                n_rel,
+                attn_scale,
+                &attn.q_buf,
+                &attn.r_buf,
+                &attn.sink_buf,
+                k_plane,
+                v_plane,
+                rel_bias,
+                rel_ext,
+            );
+        }
     }
 }
 
@@ -2534,13 +2827,13 @@ fn apply_loop_control(
     ctrl: &LoopControllerWeights,
     m: usize,
     hidden: usize,
-    batch_act: &mut DoryBatchAct,
-    #[cfg(feature = "with-kernels")] prequant: &mut PreQuantizedInput,
+    ctrl_ws: &mut LoopControlScratch,
+    proj: &mut ProjScratch,
 ) -> Result<(), K3Error> {
-    let mut gate_in = vec![0.0_f32; m * 2 * hidden];
+    resize_zeroed(&mut ctrl_ws.gate_in, m * 2 * hidden);
     for t in 0..m {
         let off = t * hidden;
-        let dst = &mut gate_in[t * 2 * hidden..(t + 1) * 2 * hidden];
+        let dst = &mut ctrl_ws.gate_in[t * 2 * hidden..(t + 1) * 2 * hidden];
         dst[..hidden].copy_from_slice(&cur[off..off + hidden]);
         dst[hidden..].copy_from_slice(&message[off..off + hidden]);
         rmsnorm_unweighted_row(&mut dst[..hidden], DEFAULT_EPS);
@@ -2548,42 +2841,15 @@ fn apply_loop_control(
     }
 
     let rank = ctrl.down.rows();
-    let mut h = vec![0.0_f32; m * rank];
-    project_cached(
-        &ctrl.down,
-        &mut h,
-        &gate_in,
-        m,
-        batch_act,
-        #[cfg(feature = "with-kernels")]
-        prequant,
-        false,
-    )?;
+    resize_zeroed(&mut ctrl_ws.h, m * rank);
+    project_cached(&ctrl.down, &mut ctrl_ws.h, &ctrl_ws.gate_in, m, proj, false)?;
 
-    let mut gain = vec![0.0_f32; m * hidden];
-    let mut forget = vec![0.0_f32; m * hidden];
-    project_cached(
-        &ctrl.gain,
-        &mut gain,
-        &h,
-        m,
-        batch_act,
-        #[cfg(feature = "with-kernels")]
-        prequant,
-        false,
-    )?;
-    project_cached(
-        &ctrl.forget,
-        &mut forget,
-        &h,
-        m,
-        batch_act,
-        #[cfg(feature = "with-kernels")]
-        prequant,
-        true,
-    )?;
+    resize_zeroed(&mut ctrl_ws.gain, m * hidden);
+    resize_zeroed(&mut ctrl_ws.forget, m * hidden);
+    project_cached(&ctrl.gain, &mut ctrl_ws.gain, &ctrl_ws.h, m, proj, false)?;
+    project_cached(&ctrl.forget, &mut ctrl_ws.forget, &ctrl_ws.h, m, proj, true)?;
     for i in 0..cur.len() {
-        cur[i] = cur[i] - forget[i].tanh() * cur[i] + gain[i].tanh() * message[i];
+        cur[i] = cur[i] - ctrl_ws.forget[i].tanh() * cur[i] + ctrl_ws.gain[i].tanh() * message[i];
     }
     Ok(())
 }
@@ -2661,8 +2927,7 @@ fn project_sliced_expert_batch(
         return jero_kernels_rvv::matmul_prequant_q8_parallel(out, &view, inp, prequant, m);
     }
     #[cfg(all(feature = "with-kernels", miri))]
-    let _ = (prequant, reuse_prequant);
-    #[cfg(all(feature = "with-kernels", not(miri)))]
+    let _ = prequant;
     let _ = reuse_prequant;
 
     let cached = DoryCachedWeight::from_tensor_view(&view, rows, cols)?;

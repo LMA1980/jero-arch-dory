@@ -135,6 +135,7 @@ pub fn scale_cache_hits() -> usize {
     scale_vector_cache().read().map_or(0, |guard| guard.hits)
 }
 
+#[cfg(feature = "with-kernels")]
 #[inline]
 pub(crate) const fn is_iq_streaming_quant(quant: QuantType) -> bool {
     matches!(

@@ -15,15 +15,20 @@ use jero_kernels_rvv::{
     BaselineKernel, BlockQ8_0, BlockQ8K, Q4_0_BLOCK_BYTES, Q4_0_BLOCK_ELEMENTS, Q4_K_M_BLOCK_BYTES,
     Q4_K_M_BLOCK_ELEMENTS, Q5_K_BLOCK_BYTES, Q5_K_BLOCK_ELEMENTS, Q6_K_BLOCK_BYTES,
     Q6_K_BLOCK_ELEMENTS, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_ELEMENTS, Q8_K_BLOCK_ELEMENTS,
-    QuantizedActQ8View, RepackedWeight, VectorKernel, dequantize_row_bytes, dequantize_token_row,
-    f16_to_f32_finite, quantize_row_q8_0, quantize_row_q8_k, vec_dot_bf16, vec_dot_f16,
-    vec_dot_q4_0, vec_dot_q4_0_q8_0, vec_dot_q4_k_q8_k, vec_dot_q5_0_q8_0_blocks,
-    vec_dot_q5_k_q8_k, vec_dot_q6_k_q8_k, vec_dot_q8_0_q8_0,
+    QuantizedActQ8View, RepackedWeight, VectorKernel, dequantize_token_row, f16_to_f32_finite,
+    quantize_row_q8_0, quantize_row_q8_k, vec_dot_bf16, vec_dot_f16,
+};
+#[cfg(all(feature = "with-kernels", miri))]
+use jero_kernels_rvv::{
+    dequantize_row_bytes, vec_dot_q4_0, vec_dot_q4_0_q8_0, vec_dot_q4_k_q8_k,
+    vec_dot_q5_0_q8_0_blocks, vec_dot_q5_k_q8_k, vec_dot_q6_k_q8_k, vec_dot_q8_0_q8_0,
 };
 #[cfg(all(feature = "with-kernels", not(miri)))]
 use jero_kernels_rvv::{
     gemv_iq1_m_q8_k, gemv_iq1_s_q8_k, gemv_iq2_s_q8_k, gemv_iq2_xs_q8_k, gemv_iq2_xxs_q8_k,
-    gemv_iq3_s_q8_k, gemv_iq3_xxs_q8_k, gemv_iq4_xs_q8_k,
+    gemv_iq3_s_q8_k, gemv_iq3_xxs_q8_k, gemv_iq4_nl_q8_0, gemv_iq4_xs_q8_k, gemv_q2_k_q8_k,
+    gemv_q3_k_q8_k, gemv_q4_0_q8_0, gemv_q4_1_q8_0, gemv_q4_k_q8_k, gemv_q5_0_q8_0, gemv_q5_1_q8_0,
+    gemv_q5_k_q8_k, gemv_q6_k_q8_k, gemv_q8_0_q8_0, matmul_quant_parallel,
 };
 
 #[cfg(not(feature = "with-kernels"))]
@@ -454,6 +459,7 @@ fn dequant_block_row_payload<const ELEMS: usize, const BYTES: usize>(
     Ok(())
 }
 
+#[cfg(any(not(feature = "with-kernels"), miri))]
 fn dot_block_rows<const ELEMS: usize, const BYTES: usize>(
     tensor: &TensorView<'_>,
     rows: usize,
@@ -696,28 +702,64 @@ fn project_matvec_kernels(
     cols: usize,
     input: &[f32],
 ) -> Result<(), K3Error> {
-    match weights.quant() {
-        QuantType::Q4_K_M => BaselineKernel::new().vec_dot_q4_k_m(output, weights, input),
-        QuantType::Q8_0 => BaselineKernel::new().vec_dot_q8_0(output, weights, input),
-        QuantType::Q6_K => BaselineKernel::new().vec_dot_q6_k(output, weights, input),
-        QuantType::Q5_K => BaselineKernel::new().vec_dot_q5_k(output, weights, input),
-        QuantType::Q4_0 => vec_dot_q4_0(output, weights, input),
-        QuantType::F16 => vec_dot_f16(output, weights, input),
-        QuantType::BF16 => vec_dot_bf16(output, weights, input),
-        QuantType::Q5_0 => dot_block_rows::<Q5_0_BLOCK_ELEMENTS, Q5_0_BLOCK_BYTES>(
-            weights,
-            rows,
-            cols,
-            input,
-            output,
-            dequantize_q5_0_block,
-        ),
-        QuantType::F32 => project_f32_rows(output, weights, rows, cols, input),
-        other => Err(K3Error::unsupported_tensor_quant(
-            "dory",
-            weights.name(),
-            other,
-        )),
+    #[cfg(not(miri))]
+    {
+        let _ = (rows, cols);
+        match weights.quant() {
+            QuantType::F32 => project_f32_rows(output, weights, output.len(), input.len(), input),
+            QuantType::F16 => vec_dot_f16(output, weights, input),
+            QuantType::BF16 => vec_dot_bf16(output, weights, input),
+            QuantType::Q4_0
+            | QuantType::Q4_1
+            | QuantType::Q5_0
+            | QuantType::Q5_1
+            | QuantType::Q8_0
+            | QuantType::Q2_K
+            | QuantType::Q3_K
+            | QuantType::Q4_K_M
+            | QuantType::Q5_K
+            | QuantType::Q6_K
+            | QuantType::IQ4_NL
+            | QuantType::IQ2_XXS
+            | QuantType::IQ2_XS
+            | QuantType::IQ2_S
+            | QuantType::IQ1_S
+            | QuantType::IQ1_M
+            | QuantType::IQ3_XXS
+            | QuantType::IQ3_S
+            | QuantType::IQ4_XS => matmul_quant_parallel(output, weights, input, 1),
+            other => Err(K3Error::unsupported_tensor_quant(
+                "dory",
+                weights.name(),
+                other,
+            )),
+        }
+    }
+    #[cfg(miri)]
+    {
+        match weights.quant() {
+            QuantType::Q4_K_M => BaselineKernel::new().vec_dot_q4_k_m(output, weights, input),
+            QuantType::Q8_0 => BaselineKernel::new().vec_dot_q8_0(output, weights, input),
+            QuantType::Q6_K => BaselineKernel::new().vec_dot_q6_k(output, weights, input),
+            QuantType::Q5_K => BaselineKernel::new().vec_dot_q5_k(output, weights, input),
+            QuantType::Q4_0 => vec_dot_q4_0(output, weights, input),
+            QuantType::F16 => vec_dot_f16(output, weights, input),
+            QuantType::BF16 => vec_dot_bf16(output, weights, input),
+            QuantType::Q5_0 => dot_block_rows::<Q5_0_BLOCK_ELEMENTS, Q5_0_BLOCK_BYTES>(
+                weights,
+                rows,
+                cols,
+                input,
+                output,
+                dequantize_q5_0_block,
+            ),
+            QuantType::F32 => project_f32_rows(output, weights, rows, cols, input),
+            other => Err(K3Error::unsupported_tensor_quant(
+                "dory",
+                weights.name(),
+                other,
+            )),
+        }
     }
 }
 
@@ -889,7 +931,15 @@ impl<'a> M1Activation<'a> {
 #[cfg(feature = "with-kernels")]
 #[inline]
 pub(crate) const fn uses_q8_0_activation(quant: QuantType) -> bool {
-    matches!(quant, QuantType::Q4_0 | QuantType::Q5_0)
+    matches!(
+        quant,
+        QuantType::Q4_0
+            | QuantType::Q4_1
+            | QuantType::Q5_0
+            | QuantType::Q5_1
+            | QuantType::Q8_0
+            | QuantType::IQ4_NL
+    )
 }
 
 /// Returns `true` when `quant` consumes `BlockQ8K` (`256`-element) quantized activations on raw LM heads.
@@ -898,7 +948,9 @@ pub(crate) const fn uses_q8_0_activation(quant: QuantType) -> bool {
 pub(crate) const fn uses_q8_k_activation(quant: QuantType) -> bool {
     matches!(
         quant,
-        QuantType::Q4_K_M
+        QuantType::Q2_K
+            | QuantType::Q3_K
+            | QuantType::Q4_K_M
             | QuantType::Q5_K
             | QuantType::Q6_K
             | QuantType::IQ2_XXS
@@ -1155,6 +1207,10 @@ fn raw_row_byte_len(tensor_name: &str, quant: QuantType, cols: usize) -> Result<
 
 /// Projects `output[..out_rows] = matrix[..out_rows, ..] * act` across `workers` partitions with
 /// zero per-call heap allocations.
+#[expect(
+    clippy::too_many_lines,
+    reason = "validates raw matrix bounds and dispatches full-matrix Q8 GEMV or row-partitioned float fallback"
+)]
 pub(crate) fn project_raw_rows_partitioned(
     output: &mut [f32],
     matrix: RawWeightMatrix<'_>,
@@ -1209,6 +1265,22 @@ pub(crate) fn project_raw_rows_partitioned(
                 matrix.raw.len()
             ),
         });
+    }
+
+    #[cfg(all(feature = "with-kernels", not(miri)))]
+    if !matches!(
+        matrix.quant,
+        QuantType::F32 | QuantType::F16 | QuantType::BF16
+    ) {
+        let dims = [matrix.cols, out_rows];
+        let full_view = TensorView::from_bytes(
+            matrix.name,
+            matrix.quant,
+            &dims,
+            0,
+            &matrix.raw[..used_bytes],
+        )?;
+        return dispatch_full_quant_gemv(output, &full_view, act);
     }
 
     let chunk_rows = aligned_partition_rows(out_rows, workers);
@@ -1280,6 +1352,7 @@ pub(crate) fn project_repacked_rows_partitioned(
             ),
         });
     }
+
     let chunk_rows = aligned_partition_rows(out_rows, workers);
     if chunk_rows >= out_rows {
         return weight.gemv_view_rows(output, act, 0..out_rows);
@@ -1315,9 +1388,55 @@ pub(crate) fn project_matrix_rows_stack(
     project_raw_rows_partitioned(output, matrix, &act, workers)
 }
 
+#[cfg(all(feature = "with-kernels", not(miri)))]
+fn dispatch_full_quant_gemv(
+    output: &mut [f32],
+    view: &TensorView<'_>,
+    act: &M1Activation<'_>,
+) -> Result<(), K3Error> {
+    let quant = view.quant();
+    if !act.q8_0.is_empty() && uses_q8_0_activation(quant) {
+        return match quant {
+            QuantType::Q4_0 => gemv_q4_0_q8_0(output, view, act.q8_0),
+            QuantType::Q4_1 => gemv_q4_1_q8_0(output, view, act.q8_0),
+            QuantType::Q5_0 => gemv_q5_0_q8_0(output, view, act.q8_0),
+            QuantType::Q5_1 => gemv_q5_1_q8_0(output, view, act.q8_0),
+            QuantType::Q8_0 => gemv_q8_0_q8_0(output, view, act.q8_0),
+            QuantType::IQ4_NL => gemv_iq4_nl_q8_0(output, view, act.q8_0),
+            _ => unreachable!(),
+        };
+    }
+    if !act.q8_k.is_empty() && uses_q8_k_activation(quant) {
+        return match quant {
+            QuantType::Q2_K => gemv_q2_k_q8_k(output, view, act.q8_k),
+            QuantType::Q3_K => gemv_q3_k_q8_k(output, view, act.q8_k),
+            QuantType::Q4_K_M => gemv_q4_k_q8_k(output, view, act.q8_k),
+            QuantType::Q5_K => gemv_q5_k_q8_k(output, view, act.q8_k),
+            QuantType::Q6_K => gemv_q6_k_q8_k(output, view, act.q8_k),
+            QuantType::IQ2_XXS => gemv_iq2_xxs_q8_k(output, view, act.q8_k),
+            QuantType::IQ2_XS => gemv_iq2_xs_q8_k(output, view, act.q8_k),
+            QuantType::IQ2_S => gemv_iq2_s_q8_k(output, view, act.q8_k),
+            QuantType::IQ1_S => gemv_iq1_s_q8_k(output, view, act.q8_k),
+            QuantType::IQ1_M => gemv_iq1_m_q8_k(output, view, act.q8_k),
+            QuantType::IQ3_XXS => gemv_iq3_xxs_q8_k(output, view, act.q8_k),
+            QuantType::IQ3_S => gemv_iq3_s_q8_k(output, view, act.q8_k),
+            QuantType::IQ4_XS => gemv_iq4_xs_q8_k(output, view, act.q8_k),
+            _ => unreachable!(),
+        };
+    }
+    if uses_q8_0_activation(quant) || uses_q8_k_activation(quant) {
+        return matmul_quant_parallel(output, view, act.input, 1);
+    }
+    Err(K3Error::unsupported_tensor_quant(
+        "dory",
+        view.name(),
+        quant,
+    ))
+}
+
 #[expect(
     clippy::too_many_lines,
-    reason = "dispatches raw row slices across scalar F32/F16/BF16 and Q8_0/Q8K/IQ kernels"
+    reason = "dispatches raw row slices across scalar F32/F16/BF16, Q8_0/Q8K/IQ kernels, and Miri fallback"
 )]
 fn project_raw_row_slice(
     output: &mut [f32],
@@ -1341,7 +1460,16 @@ fn project_raw_row_slice(
     let dims = [cols, output.len()];
     let sub_view = TensorView::from_bytes(tensor_name, quant, &dims, 0, chunk_raw)?;
 
-    #[cfg(feature = "with-kernels")]
+    #[cfg(all(feature = "with-kernels", not(miri)))]
+    {
+        let _ = chunk_raw;
+        match quant {
+            QuantType::F16 => vec_dot_f16(output, &sub_view, act.input),
+            QuantType::BF16 => vec_dot_bf16(output, &sub_view, act.input),
+            _ => dispatch_full_quant_gemv(output, &sub_view, act),
+        }
+    }
+    #[cfg(all(feature = "with-kernels", miri))]
     {
         let row_bytes = raw_row_byte_len(tensor_name, quant, cols)?;
         match quant {
@@ -1404,20 +1532,6 @@ fn project_raw_row_slice(
             | QuantType::IQ3_XXS
             | QuantType::IQ3_S
             | QuantType::IQ4_XS => {
-                #[cfg(not(miri))]
-                if !act.q8_k.is_empty() {
-                    return match quant {
-                        QuantType::IQ2_XXS => gemv_iq2_xxs_q8_k(output, &sub_view, act.q8_k),
-                        QuantType::IQ2_XS => gemv_iq2_xs_q8_k(output, &sub_view, act.q8_k),
-                        QuantType::IQ2_S => gemv_iq2_s_q8_k(output, &sub_view, act.q8_k),
-                        QuantType::IQ1_S => gemv_iq1_s_q8_k(output, &sub_view, act.q8_k),
-                        QuantType::IQ1_M => gemv_iq1_m_q8_k(output, &sub_view, act.q8_k),
-                        QuantType::IQ3_XXS => gemv_iq3_xxs_q8_k(output, &sub_view, act.q8_k),
-                        QuantType::IQ3_S => gemv_iq3_s_q8_k(output, &sub_view, act.q8_k),
-                        QuantType::IQ4_XS => gemv_iq4_xs_q8_k(output, &sub_view, act.q8_k),
-                        _ => unreachable!(),
-                    };
-                }
                 let mut row_buf = vec![0.0_f32; cols];
                 for (slot, row_raw) in output.iter_mut().zip(chunk_raw.chunks_exact(row_bytes)) {
                     dequantize_row_bytes(quant, row_raw, cols, &mut row_buf)?;

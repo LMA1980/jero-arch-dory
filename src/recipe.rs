@@ -18,9 +18,11 @@ use jero_kernels_rvv::{
     l2_norm_f32_in_place, ngpt_residual_lerp_in_place,
 };
 
+#[cfg(feature = "with-kernels")]
+use crate::physical_cache::DoryCachedWeight;
 use crate::physical_cache::{
-    AlignedF32Vec, DoryBatchAct, DoryCachedWeight, DoryPhysicalCache, DoryPhysicalSubLayer,
-    DoryStopMetadata, validate_1d_scale_view,
+    AlignedF32Vec, DoryBatchAct, DoryPhysicalCache, DoryPhysicalSubLayer, DoryStopMetadata,
+    validate_1d_scale_view,
 };
 use crate::quant;
 
