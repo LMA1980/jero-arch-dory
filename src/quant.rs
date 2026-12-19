@@ -111,7 +111,12 @@ pub(crate) const fn quant_block_geometry(quant: QuantType) -> Option<(usize, usi
         QuantType::Q4_K_M => Some((Q4_K_M_BLOCK_ELEMENTS, Q4_K_M_BLOCK_BYTES)),
         QuantType::Q5_K => Some((Q5_K_BLOCK_ELEMENTS, Q5_K_BLOCK_BYTES)),
         QuantType::Q6_K => Some((Q6_K_BLOCK_ELEMENTS, Q6_K_BLOCK_BYTES)),
-        QuantType::IQ2_XXS
+        QuantType::Q2_K
+        | QuantType::Q3_K
+        | QuantType::Q4_1
+        | QuantType::Q5_1
+        | QuantType::IQ4_NL
+        | QuantType::IQ2_XXS
         | QuantType::IQ2_XS
         | QuantType::IQ2_S
         | QuantType::IQ1_S

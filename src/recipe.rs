@@ -420,7 +420,12 @@ impl DoryRecipe {
         ) || (cfg!(feature = "with-kernels")
             && matches!(
                 quant,
-                QuantType::IQ2_XXS
+                QuantType::Q2_K
+                    | QuantType::Q3_K
+                    | QuantType::Q4_1
+                    | QuantType::Q5_1
+                    | QuantType::IQ4_NL
+                    | QuantType::IQ2_XXS
                     | QuantType::IQ2_XS
                     | QuantType::IQ2_S
                     | QuantType::IQ1_S
