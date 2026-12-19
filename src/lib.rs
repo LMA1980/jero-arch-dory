@@ -1322,13 +1322,14 @@ mod tests {
             .validate_model(gguf_meta.metadata(), &EmptyWeights)
             .unwrap();
 
-        // Unsupported quant on Q4_K_M / Q2_K fails validate_model cleanly.
+        // Unsupported quant (MXFP4) fails validate_model cleanly; Q2_K is now admitted.
         assert!(recipe.supports_quant(QuantType::Q5_0));
+        assert!(recipe.supports_quant(QuantType::Q2_K));
         let bad_q_bytes = create_synthetic_gguf_v3_with_kvs(
             "dory",
             32,
             &kvs,
-            &[("blk.0.attn_q.weight", QuantType::Q2_K, &[32, 32])],
+            &[("blk.0.attn_q.weight", QuantType::MXFP4, &[32, 32])],
         );
         let bad_q_gguf = GgufFile::parse(&bad_q_bytes).unwrap();
         assert!(matches!(
@@ -1617,7 +1618,12 @@ mod tests {
         ] {
             assert!(DoryRecipe::is_supported_quant(q));
         }
-        assert!(!DoryRecipe::is_supported_quant(QuantType::Q4_1));
+        assert!(DoryRecipe::is_supported_quant(QuantType::Q4_1));
+        assert!(DoryRecipe::is_supported_quant(QuantType::Q5_1));
+        assert!(DoryRecipe::is_supported_quant(QuantType::Q2_K));
+        assert!(DoryRecipe::is_supported_quant(QuantType::Q3_K));
+        assert!(DoryRecipe::is_supported_quant(QuantType::IQ4_NL));
+        assert!(!DoryRecipe::is_supported_quant(QuantType::MXFP4));
 
         // Canonical 40-layer and 72-layer virtual counts never multiply physical entries.
         let canonical = DoryRecipe::new();
@@ -1633,7 +1639,7 @@ mod tests {
 
         // 3. Unsupported quant fails closed in DoryCachedWeight::from_tensor_view.
         let unsupported =
-            TensorView::from_bytes("bad.weight", QuantType::Q4_1, &[32, 1], 0, &[0_u8; 20])
+            TensorView::from_bytes("bad.weight", QuantType::MXFP4, &[32, 1], 0, &[0_u8; 17])
                 .unwrap();
         assert!(DoryCachedWeight::from_tensor_view(&unsupported, 1, 32).is_err());
 
@@ -2932,6 +2938,11 @@ mod tests {
             (QuantType::IQ3_XXS, 98_usize),
             (QuantType::IQ3_S, 110_usize),
             (QuantType::IQ4_XS, 136_usize),
+            (QuantType::Q2_K, 84_usize),
+            (QuantType::Q3_K, 110_usize),
+            (QuantType::Q4_1, 20_usize * 8),
+            (QuantType::Q5_1, 24_usize * 8),
+            (QuantType::IQ4_NL, 18_usize * 8),
         ];
         let act: Vec<f32> = (0..2 * cols)
             .map(|i| {
@@ -2980,5 +2991,74 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(feature = "with-kernels")]
+    #[test]
+    fn test_inkling2_loop_accepts_iq4_nl_moe_expert_tensors() {
+        use jero_core::{GgufFile, GgufValue, test_helpers::create_synthetic_gguf_v3_with_kvs};
+
+        let mut recipe = Inkling2Recipe::new_loop();
+        recipe.num_layers = 1;
+        recipe.loop_start = 0;
+        recipe.loop_end = 1;
+        assert!(recipe.supports_quant(QuantType::IQ4_NL));
+        assert!(recipe.supports_quant(QuantType::Q2_K));
+        assert!(recipe.supports_quant(QuantType::Q3_K));
+        assert!(recipe.supports_quant(QuantType::Q4_1));
+        assert!(recipe.supports_quant(QuantType::Q5_1));
+
+        let cols = 32_usize;
+        let rows = 4_usize;
+        let experts = 2_usize;
+        let exp_bytes = rows * 18;
+        let mut raw = vec![0_u8; exp_bytes * experts];
+        for (idx, b) in raw.iter_mut().enumerate() {
+            *b = u8::try_from((idx * 13 + 7) & 0x3F).unwrap();
+        }
+        let shape = [cols, rows, experts];
+        let mut map_weights = OwnedTestWeights::new();
+        map_weights.upsert(
+            "blk.0.ffn_down_exps.weight",
+            QuantType::IQ4_NL,
+            shape.to_vec(),
+            raw.clone(),
+        );
+        let kvs = [
+            ("inkling2_loop.block_count", GgufValue::Uint32(1)),
+            (
+                "inkling2_loop.embedding_length",
+                GgufValue::Uint32(u32::try_from(cols).unwrap()),
+            ),
+        ];
+        let meta_bytes = create_synthetic_gguf_v3_with_kvs(
+            "inkling2_loop",
+            32,
+            &kvs,
+            &[("blk.0.ffn_down_exps.weight", QuantType::IQ4_NL, &shape)],
+        );
+        let gguf_meta = GgufFile::parse(&meta_bytes).unwrap();
+        recipe
+            .validate_model(gguf_meta.metadata(), &EmptyWeights)
+            .expect("inkling2_loop must accept IQ4_NL MoE expert tensor");
+
+        let shape_2d = [cols, rows];
+        let view0 = TensorView::from_bytes(
+            "blk.0.ffn_down_exps.weight",
+            QuantType::IQ4_NL,
+            &shape_2d,
+            0,
+            &raw[..exp_bytes],
+        )
+        .unwrap();
+        let cached = DoryCachedWeight::from_tensor_view(&view0, rows, cols)
+            .expect("streaming IQ4_NL cache build");
+        assert!(cached.is_raw_iq());
+        let inp = vec![0.25_f32; cols];
+        let mut out = vec![0.0_f32; rows];
+        cached
+            .project_f32(&mut out, &inp)
+            .expect("IQ4_NL streaming GEMV");
+        assert!(out.iter().all(|v| v.is_finite()));
     }
 }
