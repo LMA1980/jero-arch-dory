@@ -1683,7 +1683,9 @@ mod tests {
                         assert_eq!(w.payload_ptr().align_offset(128), 0);
                         assert_eq!(w.aligned_bytes() % 128, 0);
                         #[cfg(feature = "with-kernels")]
-                        assert_eq!(w.repacked().payload_ptr().align_offset(128), 0);
+                        if !w.is_raw_iq() {
+                            assert_eq!(w.repacked().payload_ptr().align_offset(128), 0);
+                        }
                     }
                     assert!(sqk.is_aligned_128());
                     assert!(attn_alpha.is_aligned_128());
@@ -1702,7 +1704,9 @@ mod tests {
                         assert_eq!(w.payload_ptr().align_offset(128), 0);
                         assert_eq!(w.aligned_bytes() % 128, 0);
                         #[cfg(feature = "with-kernels")]
-                        assert_eq!(w.repacked().payload_ptr().align_offset(128), 0);
+                        if !w.is_raw_iq() {
+                            assert_eq!(w.repacked().payload_ptr().align_offset(128), 0);
+                        }
                     }
                     assert!(suv.is_aligned_128());
                     assert!(mlp_alpha.is_aligned_128());
@@ -2018,11 +2022,10 @@ mod tests {
 
             #[cfg(feature = "with-kernels")]
             {
-                let mut rep_row = [0.0_f32; 32];
-                let mut oracle_row = [0.0_f32; 32];
-                cached.repacked().dequantize_row(0, &mut rep_row).unwrap();
-                quant::dequantize_row_to_f32(&view, 0, 32, &mut oracle_row).unwrap();
-                assert_eq!(rep_row, oracle_row);
+                assert!(
+                    cached.is_raw_iq(),
+                    "{quant} should stream raw aligned blocks without RepackedWeight expansion"
+                );
             }
 
             let mut prefix = [0.0_f32; 1];
@@ -2311,9 +2314,12 @@ mod tests {
 
             #[cfg(feature = "with-kernels")]
             {
-                let q8_act = jero_kernels_rvv::QuantizedActQ8::quantize(&batch_act, m, k).unwrap();
+                assert!(cached.is_raw_iq());
+                let mut pq = jero_kernels_rvv::PreQuantizedInput::new();
                 let mut direct_out = vec![0.0_f32; m * rows];
-                cached.project_batch_act(&mut direct_out, &q8_act).unwrap();
+                cached
+                    .project_batch_with_prequant(&mut direct_out, &scratch, &mut pq)
+                    .unwrap();
                 assert!(max_abs_diff(&batched_out, &direct_out) < 1e-6);
             }
         }

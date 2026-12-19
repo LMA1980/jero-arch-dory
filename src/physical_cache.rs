@@ -135,10 +135,16 @@ pub fn scale_cache_hits() -> usize {
 pub(crate) const fn is_iq_streaming_quant(quant: QuantType) -> bool {
     matches!(
         quant,
-        QuantType::Q2_K
-            | QuantType::Q3_K
+        QuantType::Q4_0
             | QuantType::Q4_1
+            | QuantType::Q5_0
             | QuantType::Q5_1
+            | QuantType::Q8_0
+            | QuantType::Q2_K
+            | QuantType::Q3_K
+            | QuantType::Q4_K_M
+            | QuantType::Q5_K
+            | QuantType::Q6_K
             | QuantType::IQ4_NL
             | QuantType::IQ2_XXS
             | QuantType::IQ2_XS
@@ -442,11 +448,13 @@ pub(crate) fn validate_1d_scale_view(
 
 /// Load-time `128-byte`-aligned physical weight matrix stored inside [`DoryPhysicalSubLayer`].
 ///
-/// When the `with-kernels` feature is active (default), this wraps `jero_kernels_rvv::RepackedWeight`
-/// directly so quantized projections (`Q5_K`, `Q6_K`, `Q8_0`, `Q4_K_M`, `Q4_0`, `Q5_0`, `F32`,
-/// `F16`, `BF16`) execute without repeated per-token block decoding across recurrent loops. When built
-/// with `--no-default-features`, it copies the tensor bytes into `128-byte`-aligned storage once at
-/// load time and evaluates through the scalar fallback kernels.
+/// When the `with-kernels` feature is active (default), quantized block formats (`Q4_0`, `Q4_1`,
+/// `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K_M`, `Q5_K`, `Q6_K`, `IQ*`) are stored in
+/// `128-byte`-aligned raw layout and stream directly through `jero_kernels_rvv` Q8 GEMV/GEMM
+/// kernels without `RepackedWeight` heap expansion; dense float/half tensors (`F32`, `F16`, `BF16`)
+/// wrap `jero_kernels_rvv::RepackedWeight`. When built with `--no-default-features`, it copies the
+/// tensor bytes into `128-byte`-aligned storage once at load time and evaluates through the scalar
+/// fallback kernels.
 #[derive(Debug, Clone)]
 pub struct DoryCachedWeight {
     #[cfg(feature = "with-kernels")]
