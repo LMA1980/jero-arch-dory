@@ -18,7 +18,7 @@
 //!   [`PreQuantizedInput`] / [`DoryBatchAct`] batched prefill projections.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use jero_core::{
@@ -749,6 +749,17 @@ struct Inkling2CacheKey {
     num_layers: u32,
     hidden_dim: u32,
     ffn_dim: u32,
+    num_heads: u32,
+    num_kv_heads: u32,
+    head_dim: u32,
+    num_experts: u32,
+    shortconv_l_cache: u32,
+    relative_length: u32,
+    sliding_window: u32,
+    swa_pattern: Vec<bool>,
+    loop_start: u32,
+    loop_end: u32,
+    loop_gate_rank: u32,
     vocab_padded: usize,
     loop_count: u32,
 }
@@ -796,6 +807,17 @@ fn cache_key_for(recipe: &Inkling2Recipe, weights: &dyn ModelWeights) -> Inkling
         num_layers: recipe.num_layers,
         hidden_dim: recipe.hidden_dim,
         ffn_dim: recipe.ffn_dim,
+        num_heads: recipe.num_heads,
+        num_kv_heads: recipe.num_kv_heads,
+        head_dim: recipe.head_dim,
+        num_experts: recipe.num_experts,
+        shortconv_l_cache: recipe.shortconv_l_cache,
+        relative_length: recipe.relative_length,
+        sliding_window: recipe.sliding_window,
+        swa_pattern: recipe.swa_pattern.clone(),
+        loop_start: recipe.loop_start,
+        loop_end: recipe.loop_end,
+        loop_gate_rank: recipe.loop_gate_rank,
         vocab_padded: recipe.vocab_size_padded,
         loop_count: recipe.loop_count,
     }
@@ -863,8 +885,10 @@ fn decode_flat_f32(view: &TensorView<'_>, expected_elems: usize) -> Result<Vec<f
             reason: format!("expected {expected_elems} elements, got {actual}"),
         });
     }
-    if view.quant() == QuantType::F32
-        && view.shape().len() == 2
+    if !matches!(
+        view.quant(),
+        QuantType::F32 | QuantType::F16 | QuantType::BF16
+    ) && view.shape().len() == 2
         && view.shape()[0] > 0
         && view.shape()[1] > 0
     {
@@ -1144,19 +1168,49 @@ fn build_inkling2_cache(
             let gu_name = format!("blk.{il}.ffn_gate_up_exps.weight");
             let g_name = format!("blk.{il}.ffn_gate_exps.weight");
             let u_name = format!("blk.{il}.ffn_up_exps.weight");
-            let (gate_up_exps_name, gate_exps_name, up_exps_name) =
-                if weights.contains_tensor(&gu_name) {
-                    (Some(gu_name), None, None)
-                } else {
-                    (None, Some(g_name), Some(u_name))
-                };
+            let down_name = format!("blk.{il}.ffn_down_exps.weight");
+            let down_view = weights.tensor(&down_name)?;
+            if down_view.shape().len() < 3 {
+                return Err(K3Error::CapabilityMismatch {
+                    architecture: recipe.architecture.to_owned(),
+                    reason: format!(
+                        "MoE expert tensor '{down_name}' must be 3D, got {:?}",
+                        down_view.shape()
+                    ),
+                });
+            }
+            let (gate_up_exps_name, gate_exps_name, up_exps_name) = if weights
+                .contains_tensor(&gu_name)
+            {
+                let gu_view = weights.tensor(&gu_name)?;
+                if gu_view.shape().len() < 3 {
+                    return Err(K3Error::CapabilityMismatch {
+                        architecture: recipe.architecture.to_owned(),
+                        reason: format!(
+                            "MoE expert tensor '{gu_name}' must be 3D, got {:?}",
+                            gu_view.shape()
+                        ),
+                    });
+                }
+                (Some(gu_name), None, None)
+            } else {
+                let gv = weights.tensor(&g_name)?;
+                let uv = weights.tensor(&u_name)?;
+                if gv.shape().len() < 3 || uv.shape().len() < 3 {
+                    return Err(K3Error::CapabilityMismatch {
+                        architecture: recipe.architecture.to_owned(),
+                        reason: format!("MoE expert tensors '{g_name}' / '{u_name}' must be 3D"),
+                    });
+                }
+                (None, Some(g_name), Some(u_name))
+            };
             Inkling2FfnWeights::Moe(Box::new(Inkling2MoeFfn {
                 gate_inp,
                 exp_probs_b,
                 gate_up_exps_name,
                 gate_exps_name,
                 up_exps_name,
-                down_exps_name: format!("blk.{il}.ffn_down_exps.weight"),
+                down_exps_name: down_name,
             }))
         } else {
             let gate = DoryCachedWeight::load_from_weights(
@@ -1336,8 +1390,47 @@ impl ShortconvHistory {
     }
 }
 
-static INKLING2_CONV_STATES: std::sync::LazyLock<Mutex<HashMap<ConvStateKey, ShortconvHistory>>> =
-    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+const MAX_INKLING2_CONV_STATES: usize = 32;
+
+static INKLING2_CONV_STATES: std::sync::LazyLock<
+    Mutex<VecDeque<(ConvStateKey, ShortconvHistory)>>,
+> = std::sync::LazyLock::new(|| Mutex::new(VecDeque::new()));
+
+fn take_conv_state(
+    key: ConvStateKey,
+    n_slots: usize,
+    conv_channels: usize,
+    hist_len: usize,
+    reset: bool,
+) -> ShortconvHistory {
+    let mut state = {
+        let mut guard = INKLING2_CONV_STATES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
+            guard
+                .remove(pos)
+                .map_or_else(ShortconvHistory::default, |(_, v)| v)
+        } else {
+            ShortconvHistory::default()
+        }
+    };
+    state.ensure_and_reset(n_slots, conv_channels, hist_len, reset);
+    state
+}
+
+fn restore_conv_state(key: ConvStateKey, state: ShortconvHistory) {
+    let mut guard = INKLING2_CONV_STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
+        guard.remove(pos);
+    }
+    while guard.len() >= MAX_INKLING2_CONV_STATES {
+        guard.pop_front();
+    }
+    guard.push_back((key, state));
+}
 
 #[derive(Default)]
 struct ProjScratch {
@@ -1803,102 +1896,26 @@ impl Inkling2Recipe {
             conv_channels,
             n_layers: cache.layers.len(),
         };
-        let mut conv_guard = INKLING2_CONV_STATES
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let conv_hist = conv_guard.entry(state_key).or_default();
-        conv_hist.ensure_and_reset(n_slots, conv_channels, n_conv - 1, start_pos == 0);
+        let mut conv_state = take_conv_state(
+            state_key,
+            n_slots,
+            conv_channels,
+            n_conv - 1,
+            start_pos == 0,
+        );
+        let conv_hist = &mut conv_state;
 
-        let mut blocks: Vec<Vec<f32>> = Vec::new();
-        let n_phys = self.num_layers as usize;
-        let is_loop = self.architecture == "inkling2_loop" && self.loop_end > self.loop_start;
-        let prelude_end = if is_loop {
-            self.loop_start as usize
-        } else {
-            n_phys
-        };
+        let forward_res = (|| -> Result<(), K3Error> {
+            let mut blocks: Vec<Vec<f32>> = Vec::new();
+            let n_phys = self.num_layers as usize;
+            let is_loop = self.architecture == "inkling2_loop" && self.loop_end > self.loop_start;
+            let prelude_end = if is_loop {
+                self.loop_start as usize
+            } else {
+                n_phys
+            };
 
-        for (il, layer_w) in cache.layers.iter().enumerate().take(prelude_end) {
-            self.execute_single_layer(
-                il,
-                il,
-                il,
-                0,
-                start_pos,
-                m,
-                layer_w,
-                weights,
-                &mut blocks,
-                false,
-                false,
-                &mut kv_view,
-                conv_hist,
-                ws,
-            )?;
-        }
-
-        if is_loop {
-            let core_start = self.loop_start as usize;
-            let core_end = self.loop_end as usize;
-            copy_into(&mut ws.prelude, &ws.cur);
-            let prelude_blocks = blocks.clone();
-
-            for pass in 0..self.loop_count {
-                let mut bank: Vec<Vec<f32>> = Vec::new();
-                if pass > 0 {
-                    if blocks.len() > prelude_blocks.len() + 1 {
-                        bank = blocks[prelude_blocks.len() + 1..].to_vec();
-                    }
-                    copy_into(&mut ws.bank_out, &ws.cur);
-                    copy_into(&mut ws.cur, &ws.prelude);
-                    blocks.clone_from(&prelude_blocks);
-                }
-
-                for (ip, layer_w) in cache
-                    .layers
-                    .iter()
-                    .enumerate()
-                    .take(core_end)
-                    .skip(core_start)
-                {
-                    let slot = self.cache_slot_for(pass, ip);
-                    let has_loop_msgs = if pass > 0
-                        && let Some(ref msg_q) = layer_w.loop_msg_query
-                    {
-                        mix_depth_residuals_into(
-                            &bank,
-                            &ws.bank_out,
-                            msg_q,
-                            4,
-                            m,
-                            hidden,
-                            &mut ws.mix,
-                        );
-                        copy_into(&mut ws.loop_msgs, &ws.mix.out);
-                        true
-                    } else {
-                        false
-                    };
-                    self.execute_single_layer(
-                        ip,
-                        ip,
-                        slot,
-                        pass,
-                        start_pos,
-                        m,
-                        layer_w,
-                        weights,
-                        &mut blocks,
-                        has_loop_msgs,
-                        pass > 0,
-                        &mut kv_view,
-                        conv_hist,
-                        ws,
-                    )?;
-                }
-            }
-
-            for (il, layer_w) in cache.layers.iter().enumerate().take(n_phys).skip(core_end) {
+            for (il, layer_w) in cache.layers.iter().enumerate().take(prelude_end) {
                 self.execute_single_layer(
                     il,
                     il,
@@ -1916,57 +1933,140 @@ impl Inkling2Recipe {
                     ws,
                 )?;
             }
-        }
 
-        if !compute_logits {
-            return Ok(());
-        }
+            if is_loop {
+                let core_start = self.loop_start as usize;
+                let core_end = self.loop_end as usize;
+                copy_into(&mut ws.prelude, &ws.cur);
+                let prelude_blocks = blocks.clone();
 
-        let last_start = (m - 1) * hidden;
-        if let Some(ref rq) = cache.output_res_query {
-            let last_blocks: Vec<Vec<f32>> = blocks
-                .iter()
-                .map(|b| b[last_start..last_start + hidden].to_vec())
-                .collect();
-            mix_depth_residuals_into(
-                &last_blocks,
-                &ws.cur[last_start..last_start + hidden],
-                rq,
-                1,
+                for pass in 0..self.loop_count {
+                    let mut bank: Vec<Vec<f32>> = Vec::new();
+                    if pass > 0 {
+                        if blocks.len() > prelude_blocks.len() + 1 {
+                            bank = blocks[prelude_blocks.len() + 1..].to_vec();
+                        }
+                        copy_into(&mut ws.bank_out, &ws.cur);
+                        copy_into(&mut ws.cur, &ws.prelude);
+                        blocks.clone_from(&prelude_blocks);
+                    }
+
+                    for (ip, layer_w) in cache
+                        .layers
+                        .iter()
+                        .enumerate()
+                        .take(core_end)
+                        .skip(core_start)
+                    {
+                        let slot = self.cache_slot_for(pass, ip);
+                        let has_loop_msgs = if pass > 0
+                            && let Some(ref msg_q) = layer_w.loop_msg_query
+                        {
+                            mix_depth_residuals_into(
+                                &bank,
+                                &ws.bank_out,
+                                msg_q,
+                                4,
+                                m,
+                                hidden,
+                                &mut ws.mix,
+                            );
+                            copy_into(&mut ws.loop_msgs, &ws.mix.out);
+                            true
+                        } else {
+                            false
+                        };
+                        self.execute_single_layer(
+                            ip,
+                            ip,
+                            slot,
+                            pass,
+                            start_pos,
+                            m,
+                            layer_w,
+                            weights,
+                            &mut blocks,
+                            has_loop_msgs,
+                            pass > 0,
+                            &mut kv_view,
+                            conv_hist,
+                            ws,
+                        )?;
+                    }
+                }
+
+                for (il, layer_w) in cache.layers.iter().enumerate().take(n_phys).skip(core_end) {
+                    self.execute_single_layer(
+                        il,
+                        il,
+                        il,
+                        0,
+                        start_pos,
+                        m,
+                        layer_w,
+                        weights,
+                        &mut blocks,
+                        false,
+                        false,
+                        &mut kv_view,
+                        conv_hist,
+                        ws,
+                    )?;
+                }
+            }
+
+            if !compute_logits {
+                return Ok(());
+            }
+
+            let last_start = (m - 1) * hidden;
+            if let Some(ref rq) = cache.output_res_query {
+                let last_blocks: Vec<Vec<f32>> = blocks
+                    .iter()
+                    .map(|b| b[last_start..last_start + hidden].to_vec())
+                    .collect();
+                mix_depth_residuals_into(
+                    &last_blocks,
+                    &ws.cur[last_start..last_start + hidden],
+                    rq,
+                    1,
+                    1,
+                    hidden,
+                    &mut ws.mix,
+                );
+                copy_into(&mut ws.norm_tmp, &ws.mix.out);
+            } else {
+                copy_into(&mut ws.norm_tmp, &ws.cur[last_start..last_start + hidden]);
+            }
+            resize_zeroed(&mut ws.ffn_out, hidden);
+            rmsnorm_rows(
+                &mut ws.ffn_out,
+                &ws.norm_tmp,
+                cache.output_norm.as_slice(),
                 1,
                 hidden,
-                &mut ws.mix,
+                self.rms_eps,
             );
-            copy_into(&mut ws.norm_tmp, &ws.mix.out);
-        } else {
-            copy_into(&mut ws.norm_tmp, &ws.cur[last_start..last_start + hidden]);
-        }
-        resize_zeroed(&mut ws.ffn_out, hidden);
-        rmsnorm_rows(
-            &mut ws.ffn_out,
-            &ws.norm_tmp,
-            cache.output_norm.as_slice(),
-            1,
-            hidden,
-            self.rms_eps,
-        );
 
-        resize_zeroed(&mut ws.padded_logits, self.vocab_size_padded);
-        cache
-            .lm_head
-            .project_f32(&mut ws.padded_logits, &ws.ffn_out)?;
-        if self.final_logit_softcapping > 0.0 {
-            let cap = self.final_logit_softcapping;
-            for v in &mut ws.padded_logits[..self.vocab_size_unpadded] {
-                *v = cap * (*v / cap).tanh();
+            resize_zeroed(&mut ws.padded_logits, self.vocab_size_padded);
+            cache
+                .lm_head
+                .project_f32(&mut ws.padded_logits, &ws.ffn_out)?;
+            if self.final_logit_softcapping > 0.0 {
+                let cap = self.final_logit_softcapping;
+                for v in &mut ws.padded_logits[..self.vocab_size_unpadded] {
+                    *v = cap * (*v / cap).tanh();
+                }
             }
-        }
-        logits_out[..self.vocab_size_unpadded]
-            .copy_from_slice(&ws.padded_logits[..self.vocab_size_unpadded]);
-        if logits_out.len() > self.vocab_size_unpadded {
-            logits_out[self.vocab_size_unpadded..].fill(0.0);
-        }
-        Ok(())
+            logits_out[..self.vocab_size_unpadded]
+                .copy_from_slice(&ws.padded_logits[..self.vocab_size_unpadded]);
+            if logits_out.len() > self.vocab_size_unpadded {
+                logits_out[self.vocab_size_unpadded..].fill(0.0);
+            }
+            Ok(())
+        })();
+        restore_conv_state(state_key, conv_state);
+        forward_res
     }
 
     #[expect(
@@ -2314,10 +2414,11 @@ impl Inkling2Recipe {
                     } else {
                         &mut heap_scores[..attend_len]
                     };
+                    let has_sink = lw.attn_sink_proj.is_some();
                     attend_head_slice(
                         out_h, scores, t, h, pos_q, win_start, attend_len, gqa_group, n_heads,
                         head_dim, q_dim, kv_dim, n_rel, attn_scale, q_buf, r_buf, sink_buf,
-                        k_plane, v_plane, rel_bias, rel_ext,
+                        has_sink, k_plane, v_plane, rel_bias, rel_ext,
                     );
                 });
         } else {
@@ -2334,6 +2435,7 @@ impl Inkling2Recipe {
                 kv_dim,
                 n_rel,
                 attn_scale,
+                lw.attn_sink_proj.is_some(),
                 k_plane,
                 v_plane,
                 lw.attn_rel_bias.as_deref(),
@@ -2355,6 +2457,7 @@ impl Inkling2Recipe {
                 kv_dim,
                 n_rel,
                 attn_scale,
+                lw.attn_sink_proj.is_some(),
                 k_plane,
                 v_plane,
                 lw.attn_rel_bias.as_deref(),
@@ -2696,6 +2799,7 @@ fn attend_head_slice(
     q_buf: &[f32],
     r_buf: &[f32],
     sink_buf: &[f32],
+    has_sink: bool,
     k_plane: &[f32],
     v_plane: &[f32],
     rel_bias: Option<&[f32]>,
@@ -2706,7 +2810,7 @@ fn attend_head_slice(
     let r_vec = &r_buf[t * n_heads * n_rel + h * n_rel..t * n_heads * n_rel + (h + 1) * n_rel];
     let sink_t = sink_buf[t * n_heads + h];
 
-    let mut max_s = 0.0_f32;
+    let mut max_s = if has_sink { 0.0_f32 } else { f32::NEG_INFINITY };
     for pos_k in win_start..=pos_q {
         let k_vec =
             &k_plane[pos_k * kv_dim + kvh * head_dim..pos_k * kv_dim + (kvh + 1) * head_dim];
@@ -2725,7 +2829,7 @@ fn attend_head_slice(
         max_s = max_s.max(s);
     }
 
-    let mut denom = (-max_s).exp();
+    let mut denom = if has_sink { (-max_s).exp() } else { 0.0_f32 };
     for s in &mut scores[..attend_len] {
         *s = (*s - max_s).exp();
         denom += *s;
@@ -2762,6 +2866,7 @@ fn run_attention_sequential(
     kv_dim: usize,
     n_rel: usize,
     attn_scale: f32,
+    has_sink: bool,
     k_plane: &[f32],
     v_plane: &[f32],
     rel_bias: Option<&[f32]>,
@@ -2797,6 +2902,7 @@ fn run_attention_sequential(
                 &attn.q_buf,
                 &attn.r_buf,
                 &attn.sink_buf,
+                has_sink,
                 k_plane,
                 v_plane,
                 rel_bias,
@@ -2905,22 +3011,7 @@ fn project_sliced_expert_batch(
         &raw[start..end],
     )?;
     #[cfg(all(feature = "with-kernels", not(miri)))]
-    if m >= 2
-        && !matches!(
-            view.quant(),
-            QuantType::F32
-                | QuantType::F16
-                | QuantType::BF16
-                | QuantType::IQ2_XXS
-                | QuantType::IQ2_XS
-                | QuantType::IQ2_S
-                | QuantType::IQ1_S
-                | QuantType::IQ1_M
-                | QuantType::IQ3_XXS
-                | QuantType::IQ3_S
-                | QuantType::IQ4_XS
-        )
-    {
+    if m >= 1 {
         if !reuse_prequant {
             prequant.begin_batch(m, cols);
         }

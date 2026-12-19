@@ -11,6 +11,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::ops::Deref;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 #[cfg(feature = "with-kernels")]
@@ -97,10 +98,10 @@ struct ScaleCacheKey {
 struct ScaleVectorCache {
     entries: HashMap<ScaleCacheKey, AlignedF32Vec>,
     order: VecDeque<ScaleCacheKey>,
-    hits: usize,
 }
 
 static SCALE_VECTOR_CACHE: OnceLock<RwLock<ScaleVectorCache>> = OnceLock::new();
+static SCALE_CACHE_HITS: AtomicUsize = AtomicUsize::new(0);
 
 fn scale_vector_cache() -> &'static RwLock<ScaleVectorCache> {
     SCALE_VECTOR_CACHE.get_or_init(|| RwLock::new(ScaleVectorCache::default()))
@@ -108,15 +109,9 @@ fn scale_vector_cache() -> &'static RwLock<ScaleVectorCache> {
 
 fn fingerprint_scale_bytes(raw: &[u8]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64 ^ (raw.len() as u64);
-    for &b in &raw[..raw.len().min(64)] {
+    for &b in raw {
         hash ^= u64::from(b);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    if raw.len() > 64 {
-        for &b in &raw[raw.len() - 64..] {
-            hash ^= u64::from(b);
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
     }
     hash
 }
@@ -132,7 +127,7 @@ pub fn cached_scale_vector_count() -> usize {
 /// Returns the cumulative number of `OnceLock` 1D norm/scale vector cache hits.
 #[must_use]
 pub fn scale_cache_hits() -> usize {
-    scale_vector_cache().read().map_or(0, |guard| guard.hits)
+    SCALE_CACHE_HITS.load(Ordering::Relaxed)
 }
 
 #[cfg(feature = "with-kernels")]
@@ -236,11 +231,11 @@ impl AlignedF32Vec {
             expected_len,
             fingerprint: fingerprint_scale_bytes(raw),
         };
-        if let Ok(mut guard) = scale_vector_cache().write()
+        if let Ok(guard) = scale_vector_cache().read()
             && let Some(cached) = guard.entries.get(&key)
         {
             let cloned = cached.clone();
-            guard.hits = guard.hits.saturating_add(1);
+            SCALE_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
             return Ok(cloned);
         }
 

@@ -754,6 +754,31 @@ fn project_matvec_kernels(
                 dequantize_q5_0_block,
             ),
             QuantType::F32 => project_f32_rows(output, weights, rows, cols, input),
+            QuantType::Q4_1
+            | QuantType::Q5_1
+            | QuantType::Q2_K
+            | QuantType::Q3_K
+            | QuantType::IQ4_NL
+            | QuantType::IQ2_XXS
+            | QuantType::IQ2_XS
+            | QuantType::IQ2_S
+            | QuantType::IQ1_S
+            | QuantType::IQ1_M
+            | QuantType::IQ3_XXS
+            | QuantType::IQ3_S
+            | QuantType::IQ4_XS => {
+                let row_bytes = raw_row_byte_len(weights.name(), weights.quant(), cols)?;
+                let mut row_buf = vec![0.0_f32; cols];
+                for (slot, row_raw) in output
+                    .iter_mut()
+                    .take(rows)
+                    .zip(weights.as_bytes().chunks_exact(row_bytes))
+                {
+                    dequantize_row_bytes(weights.quant(), row_raw, cols, &mut row_buf)?;
+                    *slot = BaselineKernel::new().dot_product_f32(&row_buf, input);
+                }
+                Ok(())
+            }
             other => Err(K3Error::unsupported_tensor_quant(
                 "dory",
                 weights.name(),
@@ -1524,7 +1549,12 @@ fn project_raw_row_slice(
             ),
             QuantType::F16 => vec_dot_f16(output, &sub_view, act.input),
             QuantType::BF16 => vec_dot_bf16(output, &sub_view, act.input),
-            QuantType::IQ2_XXS
+            QuantType::Q4_1
+            | QuantType::Q5_1
+            | QuantType::Q2_K
+            | QuantType::Q3_K
+            | QuantType::IQ4_NL
+            | QuantType::IQ2_XXS
             | QuantType::IQ2_XS
             | QuantType::IQ2_S
             | QuantType::IQ1_S
