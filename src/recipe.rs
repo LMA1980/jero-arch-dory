@@ -2594,6 +2594,65 @@ fn run_dory_attention_cached_with_kv_view(
 }
 
 #[cfg(feature = "with-kernels")]
+#[cfg(feature = "with-kernels")]
+fn project_siblings_m1(
+    input: &[f32],
+    targets: &mut [(&mut [f32], &DoryCachedWeight)],
+    scope: &ScratchScope<'_>,
+    workers: usize,
+) -> Result<(), K3Error> {
+    let has_repacked = targets.iter().any(|(_, w)| !w.is_raw_iq());
+    let needs_q8_0 = targets
+        .iter()
+        .any(|(_, w)| w.is_raw_iq() && quant::uses_q8_0_activation(w.quant()));
+    let needs_q8_k = targets
+        .iter()
+        .any(|(_, w)| w.is_raw_iq() && quant::uses_q8_k_activation(w.quant()));
+    let act_view = if has_repacked {
+        Some(QuantizedActQ8View::quantize_row_in_scope(input, scope)?)
+    } else {
+        None
+    };
+    let act_q8_0 = if needs_q8_0 {
+        let act_raw = scope.alloc_u8(quant::m1_act_scratch_bytes(input.len()))?;
+        Some(quant::prepare_m1_activation(
+            input,
+            QuantType::Q8_0,
+            act_raw,
+        )?)
+    } else {
+        None
+    };
+    let act_q8_k = if needs_q8_k {
+        let act_raw = scope.alloc_u8(quant::m1_act_scratch_bytes(input.len()))?;
+        Some(quant::prepare_m1_activation(
+            input,
+            QuantType::IQ4_XS,
+            act_raw,
+        )?)
+    } else {
+        None
+    };
+    for (dst, w) in targets.iter_mut() {
+        if !w.is_raw_iq()
+            && let Some(ref view) = act_view
+        {
+            w.project_m1_repacked(dst, view, workers)?;
+        } else if quant::uses_q8_0_activation(w.quant())
+            && let Some(ref act) = act_q8_0
+        {
+            w.project_m1_raw_with_input(dst, act, workers)?;
+        } else if quant::uses_q8_k_activation(w.quant())
+            && let Some(ref act) = act_q8_k
+        {
+            w.project_m1_raw_with_input(dst, act, workers)?;
+        } else {
+            project_cached_m1_row(w, dst, input, None, scope, workers)?;
+        }
+    }
+    Ok(())
+}
+
 fn project_cached_m1_row(
     weight: &DoryCachedWeight,
     output: &mut [f32],
@@ -2661,44 +2720,20 @@ fn project_and_norm_attention_qkv(
     let q_dim = num_heads * head_dim;
     validate_attention_scales(*physical_idx, sqk.len(), attn_gate.len(), q_dim)?;
 
-    // Quantize `cur` once for Wq, Wk, Wv, and Wgate with zero heap allocations.
+    // Quantize `cur` once per required activation format across Wq, Wk, Wv, and Wgate.
     #[cfg(feature = "with-kernels")]
     {
-        let has_repacked =
-            !wq.is_raw_iq() || !wk.is_raw_iq() || !wv.is_raw_iq() || !wgate.is_raw_iq();
-        let has_raw_iq = wq.is_raw_iq() || wk.is_raw_iq() || wv.is_raw_iq() || wgate.is_raw_iq();
-        let act_view = if has_repacked {
-            Some(QuantizedActQ8View::quantize_row_in_scope(state.cur, scope)?)
-        } else {
-            None
-        };
-        let raw_act = if has_raw_iq {
-            let act_bytes = quant::m1_act_scratch_bytes(state.cur.len());
-            let act_raw = scope.alloc_u8(act_bytes)?;
-            Some(quant::prepare_m1_activation(
-                state.cur,
-                QuantType::IQ4_XS,
-                act_raw,
-            )?)
-        } else {
-            None
-        };
-        for (dst, w) in [
-            (&mut *projected.q, wq),
-            (&mut *projected.k, wk),
-            (&mut *projected.v, wv),
-            (&mut *projected.gate, wgate),
-        ] {
-            if !w.is_raw_iq()
-                && let Some(ref view) = act_view
-            {
-                w.project_m1_repacked(dst, view, workers)?;
-            } else if let Some(ref act) = raw_act {
-                w.project_m1_raw_with_input(dst, act, workers)?;
-            } else {
-                project_cached_m1_row(w, dst, state.cur, None, scope, workers)?;
-            }
-        }
+        project_siblings_m1(
+            state.cur,
+            &mut [
+                (&mut *projected.q, wq),
+                (&mut *projected.k, wk),
+                (&mut *projected.v, wv),
+                (&mut *projected.gate, wgate),
+            ],
+            scope,
+            workers,
+        )?;
     }
     #[cfg(not(feature = "with-kernels"))]
     {
@@ -3429,38 +3464,15 @@ fn run_dory_mlp_in_scope(
     let up = scope.alloc_f32(ffn_dim)?;
     let hidden_ffn = scope.alloc_f32(ffn_dim)?;
 
-    // Quantize `cur` once for both Wgate and Wup with zero heap allocations.
+    // Quantize `cur` once per required activation format across Wgate and Wup.
     #[cfg(feature = "with-kernels")]
     {
-        let has_repacked = !wgate.is_raw_iq() || !wup.is_raw_iq();
-        let has_raw_iq = wgate.is_raw_iq() || wup.is_raw_iq();
-        let act_view = if has_repacked {
-            Some(QuantizedActQ8View::quantize_row_in_scope(cur, scope)?)
-        } else {
-            None
-        };
-        let raw_act = if has_raw_iq {
-            let act_bytes = quant::m1_act_scratch_bytes(cur.len());
-            let act_raw = scope.alloc_u8(act_bytes)?;
-            Some(quant::prepare_m1_activation(
-                cur,
-                QuantType::IQ4_XS,
-                act_raw,
-            )?)
-        } else {
-            None
-        };
-        for (dst, w) in [(&mut *gate, wgate), (&mut *up, wup)] {
-            if !w.is_raw_iq()
-                && let Some(ref view) = act_view
-            {
-                w.project_m1_repacked(dst, view, workers)?;
-            } else if let Some(ref act) = raw_act {
-                w.project_m1_raw_with_input(dst, act, workers)?;
-            } else {
-                project_cached_m1_row(w, dst, cur, None, scope, workers)?;
-            }
-        }
+        project_siblings_m1(
+            cur,
+            &mut [(&mut *gate, wgate), (&mut *up, wup)],
+            scope,
+            workers,
+        )?;
     }
     #[cfg(not(feature = "with-kernels"))]
     {
