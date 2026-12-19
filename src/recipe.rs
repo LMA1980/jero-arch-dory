@@ -13,11 +13,13 @@ use jero_core::{
 
 #[cfg(feature = "with-kernels")]
 use jero_kernels_rvv::{
-    AttentionMaskConfig, QuantizedActQ8View, RopeType, apply_rope_with_cos_sin,
+    AttentionMaskConfig, PreQuantizedInput, QuantizedActQ8View, RopeType, apply_rope_with_cos_sin,
     compute_rope_cos_sin, gqa_causal_attention_prefill_f32, gqa_causal_attention_with_scratch_f32,
     l2_norm_f32_in_place, ngpt_residual_lerp_in_place,
 };
 
+#[cfg(feature = "with-kernels")]
+use crate::physical_cache::DoryCachedWeight;
 use crate::physical_cache::{
     AlignedF32Vec, DoryBatchAct, DoryPhysicalCache, DoryPhysicalSubLayer, DoryStopMetadata,
     validate_1d_scale_view,
@@ -415,7 +417,18 @@ impl DoryRecipe {
                 | QuantType::Q4_K_M
                 | QuantType::Q5_K
                 | QuantType::Q6_K
-        )
+        ) || (cfg!(feature = "with-kernels")
+            && matches!(
+                quant,
+                QuantType::IQ2_XXS
+                    | QuantType::IQ2_XS
+                    | QuantType::IQ2_S
+                    | QuantType::IQ1_S
+                    | QuantType::IQ1_M
+                    | QuantType::IQ3_XXS
+                    | QuantType::IQ3_S
+                    | QuantType::IQ4_XS
+            ))
     }
 
     /// Builds a load-time [`DoryPhysicalCache`] containing strictly `0..self.physical_layer_count()`
@@ -1915,6 +1928,8 @@ fn dory_decode_scratch_layout(
             scratch_f32_bytes(scores_len)?,
             scratch_act_view_bytes(hidden_dim)?,
             scratch_act_view_bytes(q_dim)?,
+            align_scratch_slot_bytes(quant::m1_act_scratch_bytes(hidden_dim))?,
+            align_scratch_slot_bytes(quant::m1_act_scratch_bytes(q_dim))?,
         ],
         "attention decode scratch byte overflow",
     )?;
@@ -1927,6 +1942,8 @@ fn dory_decode_scratch_layout(
             scratch_f32_bytes(hidden_dim)?,
             scratch_act_view_bytes(hidden_dim)?,
             scratch_act_view_bytes(ffn_dim)?,
+            align_scratch_slot_bytes(quant::m1_act_scratch_bytes(hidden_dim))?,
+            align_scratch_slot_bytes(quant::m1_act_scratch_bytes(ffn_dim))?,
         ],
         "mlp decode scratch byte overflow",
     )?;
@@ -2086,6 +2103,8 @@ fn resolve_kv_slot_and_view<'a, 'b>(
 
 struct DoryPrefillScratch {
     act_batch: DoryBatchAct,
+    #[cfg(feature = "with-kernels")]
+    prequant: PreQuantizedInput,
     residual_row: Vec<f32>,
     sub_out: Vec<f32>,
     q: Vec<f32>,
@@ -2103,6 +2122,8 @@ impl DoryPrefillScratch {
     fn new(m: usize, hidden_dim: usize) -> Self {
         Self {
             act_batch: DoryBatchAct::new(),
+            #[cfg(feature = "with-kernels")]
+            prequant: PreQuantizedInput::new(),
             residual_row: vec![0.0_f32; hidden_dim],
             sub_out: vec![0.0_f32; m * hidden_dim],
             q: Vec::new(),
@@ -2567,6 +2588,26 @@ fn run_dory_attention_cached_with_kv_view(
     Ok(sub_out.to_vec())
 }
 
+#[cfg(feature = "with-kernels")]
+fn project_cached_m1_row(
+    weight: &DoryCachedWeight,
+    output: &mut [f32],
+    input: &[f32],
+    act_view: Option<&QuantizedActQ8View<'_>>,
+    scope: &ScratchScope<'_>,
+    workers: usize,
+) -> Result<(), K3Error> {
+    if !weight.is_raw_iq()
+        && let Some(view) = act_view
+    {
+        return weight.project_m1_repacked(output, view, workers);
+    }
+    let act_bytes = quant::m1_act_scratch_bytes(input.len());
+    let act_raw = scope.alloc_u8(act_bytes)?;
+    let act = quant::prepare_m1_activation(input, weight.quant(), act_raw)?;
+    weight.project_m1_raw_with_input(output, &act, workers)
+}
+
 struct DoryProjectedQkv<'a> {
     q: &'a mut [f32],
     k: &'a mut [f32],
@@ -2618,11 +2659,41 @@ fn project_and_norm_attention_qkv(
     // Quantize `cur` once for Wq, Wk, Wv, and Wgate with zero heap allocations.
     #[cfg(feature = "with-kernels")]
     {
-        let act = QuantizedActQ8View::quantize_row_in_scope(state.cur, scope)?;
-        wq.project_m1_repacked(projected.q, &act, workers)?;
-        wk.project_m1_repacked(projected.k, &act, workers)?;
-        wv.project_m1_repacked(projected.v, &act, workers)?;
-        wgate.project_m1_repacked(projected.gate, &act, workers)?;
+        let has_repacked =
+            !wq.is_raw_iq() || !wk.is_raw_iq() || !wv.is_raw_iq() || !wgate.is_raw_iq();
+        let has_raw_iq = wq.is_raw_iq() || wk.is_raw_iq() || wv.is_raw_iq() || wgate.is_raw_iq();
+        let act_view = if has_repacked {
+            Some(QuantizedActQ8View::quantize_row_in_scope(state.cur, scope)?)
+        } else {
+            None
+        };
+        let raw_act = if has_raw_iq {
+            let act_bytes = quant::m1_act_scratch_bytes(state.cur.len());
+            let act_raw = scope.alloc_u8(act_bytes)?;
+            Some(quant::prepare_m1_activation(
+                state.cur,
+                QuantType::IQ4_XS,
+                act_raw,
+            )?)
+        } else {
+            None
+        };
+        for (dst, w) in [
+            (&mut *projected.q, wq),
+            (&mut *projected.k, wk),
+            (&mut *projected.v, wv),
+            (&mut *projected.gate, wgate),
+        ] {
+            if !w.is_raw_iq()
+                && let Some(ref view) = act_view
+            {
+                w.project_m1_repacked(dst, view, workers)?;
+            } else if let Some(ref act) = raw_act {
+                w.project_m1_raw_with_input(dst, act, workers)?;
+            } else {
+                project_cached_m1_row(w, dst, state.cur, None, scope, workers)?;
+            }
+        }
     }
     #[cfg(not(feature = "with-kernels"))]
     {
@@ -2814,8 +2885,12 @@ fn run_dory_attention_in_scope(
 
     #[cfg(feature = "with-kernels")]
     {
-        let act_wo = QuantizedActQ8View::quantize_row_in_scope(attn_heads_out, scope)?;
-        wo.project_m1_repacked(sub_out, &act_wo, workers)?;
+        if wo.is_raw_iq() {
+            project_cached_m1_row(wo, sub_out, attn_heads_out, None, scope, workers)?;
+        } else {
+            let act_wo = QuantizedActQ8View::quantize_row_in_scope(attn_heads_out, scope)?;
+            wo.project_m1_repacked(sub_out, &act_wo, workers)?;
+        }
     }
     #[cfg(not(feature = "with-kernels"))]
     {
@@ -2828,6 +2903,7 @@ fn run_dory_attention_in_scope(
 
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "complete batched nGPT attention sub-layer over RepackedWeight, QuantizedActQ8, and gqa_causal_attention_prefill_f32"
 )]
 #[expect(
@@ -2881,10 +2957,25 @@ fn run_dory_attention_batched_cached(
 
     // Quantize [M, hidden_dim] activations once and reuse across Q, K, V, and attn_gate projections.
     scratch.act_batch.prepare_into(cur, m, hidden_dim)?;
-    wq.project_batch_prepared(&mut scratch.q, &scratch.act_batch)?;
-    wk.project_batch_prepared(&mut scratch.k, &scratch.act_batch)?;
-    wv.project_batch_prepared(&mut scratch.v, &scratch.act_batch)?;
-    wgate.project_batch_prepared(&mut scratch.gate, &scratch.act_batch)?;
+    #[cfg(feature = "with-kernels")]
+    {
+        scratch.prequant.begin_batch(m, hidden_dim);
+        wq.project_batch_with_prequant(&mut scratch.q, &scratch.act_batch, &mut scratch.prequant)?;
+        wk.project_batch_with_prequant(&mut scratch.k, &scratch.act_batch, &mut scratch.prequant)?;
+        wv.project_batch_with_prequant(&mut scratch.v, &scratch.act_batch, &mut scratch.prequant)?;
+        wgate.project_batch_with_prequant(
+            &mut scratch.gate,
+            &scratch.act_batch,
+            &mut scratch.prequant,
+        )?;
+    }
+    #[cfg(not(feature = "with-kernels"))]
+    {
+        wq.project_batch_prepared(&mut scratch.q, &scratch.act_batch)?;
+        wk.project_batch_prepared(&mut scratch.k, &scratch.act_batch)?;
+        wv.project_batch_prepared(&mut scratch.v, &scratch.act_batch)?;
+        wgate.project_batch_prepared(&mut scratch.gate, &scratch.act_batch)?;
+    }
 
     let use_swa = recipe.sublayer_uses_swa_rope(*physical_idx, *kind);
     let theta = if use_swa {
@@ -2939,6 +3030,16 @@ fn run_dory_attention_batched_cached(
     scratch
         .act_batch
         .prepare_into(&scratch.attn_heads_out, m, q_dim)?;
+    #[cfg(feature = "with-kernels")]
+    {
+        scratch.prequant.begin_batch(m, q_dim);
+        wo.project_batch_with_prequant(
+            &mut scratch.sub_out,
+            &scratch.act_batch,
+            &mut scratch.prequant,
+        )?;
+    }
+    #[cfg(not(feature = "with-kernels"))]
     wo.project_batch_prepared(&mut scratch.sub_out, &scratch.act_batch)?;
     l2_normalize_rows_in_place(&mut scratch.sub_out, hidden_dim, DORY_L2_EPS);
     Ok(())
@@ -3326,9 +3427,35 @@ fn run_dory_mlp_in_scope(
     // Quantize `cur` once for both Wgate and Wup with zero heap allocations.
     #[cfg(feature = "with-kernels")]
     {
-        let act = QuantizedActQ8View::quantize_row_in_scope(cur, scope)?;
-        wgate.project_m1_repacked(gate, &act, workers)?;
-        wup.project_m1_repacked(up, &act, workers)?;
+        let has_repacked = !wgate.is_raw_iq() || !wup.is_raw_iq();
+        let has_raw_iq = wgate.is_raw_iq() || wup.is_raw_iq();
+        let act_view = if has_repacked {
+            Some(QuantizedActQ8View::quantize_row_in_scope(cur, scope)?)
+        } else {
+            None
+        };
+        let raw_act = if has_raw_iq {
+            let act_bytes = quant::m1_act_scratch_bytes(cur.len());
+            let act_raw = scope.alloc_u8(act_bytes)?;
+            Some(quant::prepare_m1_activation(
+                cur,
+                QuantType::IQ4_XS,
+                act_raw,
+            )?)
+        } else {
+            None
+        };
+        for (dst, w) in [(&mut *gate, wgate), (&mut *up, wup)] {
+            if !w.is_raw_iq()
+                && let Some(ref view) = act_view
+            {
+                w.project_m1_repacked(dst, view, workers)?;
+            } else if let Some(ref act) = raw_act {
+                w.project_m1_raw_with_input(dst, act, workers)?;
+            } else {
+                project_cached_m1_row(w, dst, cur, None, scope, workers)?;
+            }
+        }
     }
     #[cfg(not(feature = "with-kernels"))]
     {
@@ -3350,8 +3477,12 @@ fn run_dory_mlp_in_scope(
 
     #[cfg(feature = "with-kernels")]
     {
-        let act_down = QuantizedActQ8View::quantize_row_in_scope(hidden_ffn, scope)?;
-        wdown.project_m1_repacked(sub_out, &act_down, workers)?;
+        if wdown.is_raw_iq() {
+            project_cached_m1_row(wdown, sub_out, hidden_ffn, None, scope, workers)?;
+        } else {
+            let act_down = QuantizedActQ8View::quantize_row_in_scope(hidden_ffn, scope)?;
+            wdown.project_m1_repacked(sub_out, &act_down, workers)?;
+        }
     }
     #[cfg(not(feature = "with-kernels"))]
     {
@@ -3461,8 +3592,25 @@ fn run_dory_mlp_batched_cached(
 
     // Quantize [M, hidden_dim] activations once and reuse across ffn_gate and ffn_up.
     scratch.act_batch.prepare_into(cur, m, hidden_dim)?;
-    wgate.project_batch_prepared(&mut scratch.mlp_gate, &scratch.act_batch)?;
-    wup.project_batch_prepared(&mut scratch.mlp_up, &scratch.act_batch)?;
+    #[cfg(feature = "with-kernels")]
+    {
+        scratch.prequant.begin_batch(m, hidden_dim);
+        wgate.project_batch_with_prequant(
+            &mut scratch.mlp_gate,
+            &scratch.act_batch,
+            &mut scratch.prequant,
+        )?;
+        wup.project_batch_with_prequant(
+            &mut scratch.mlp_up,
+            &scratch.act_batch,
+            &mut scratch.prequant,
+        )?;
+    }
+    #[cfg(not(feature = "with-kernels"))]
+    {
+        wgate.project_batch_prepared(&mut scratch.mlp_gate, &scratch.act_batch)?;
+        wup.project_batch_prepared(&mut scratch.mlp_up, &scratch.act_batch)?;
+    }
 
     apply_mlp_swiglu_and_norm(
         &mut scratch.hidden_ffn,
@@ -3478,6 +3626,16 @@ fn run_dory_mlp_batched_cached(
     scratch
         .act_batch
         .prepare_into(&scratch.hidden_ffn, m, ffn_dim)?;
+    #[cfg(feature = "with-kernels")]
+    {
+        scratch.prequant.begin_batch(m, ffn_dim);
+        wdown.project_batch_with_prequant(
+            &mut scratch.sub_out,
+            &scratch.act_batch,
+            &mut scratch.prequant,
+        )?;
+    }
+    #[cfg(not(feature = "with-kernels"))]
     wdown.project_batch_prepared(&mut scratch.sub_out, &scratch.act_batch)?;
     l2_normalize_rows_in_place(&mut scratch.sub_out, hidden_dim, DORY_L2_EPS);
     Ok(())

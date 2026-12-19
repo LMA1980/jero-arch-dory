@@ -1,14 +1,17 @@
 //! `jero-arch-dory`: NVIDIA Nemotron-Labs Dory1.0 looped latent-recurrent nGPT architecture recipe
 //! for the `SpacemiT` K3 platform.
 
+pub mod inkling2;
 pub mod physical_cache;
 mod quant;
 pub mod recipe;
 
+pub use inkling2::Inkling2Recipe;
 pub use physical_cache::{
     AlignedF32Block, AlignedF32Vec, DORY_BOS_TOKEN, DORY_EOS_TOKEN, DORY_IM_START_TOKEN,
     DORY_MEDIUM_REASONING_SUFFIX, DORY_THINK_CLOSE_TOKEN, DORY_THINK_OPEN_TOKEN, DoryBatchAct,
     DoryCachedWeight, DoryPhysicalCache, DoryPhysicalSubLayer, DoryStopMetadata,
+    cached_scale_vector_count, scale_cache_hits,
 };
 pub use recipe::{
     CANONICAL_DORY_LAYER_PATTERN, DORY_DEFAULT_VOCAB_SIZE, DORY_L2_EPS, DoryKvCacheMode,
@@ -1603,6 +1606,14 @@ mod tests {
             QuantType::Q4_K_M,
             QuantType::Q5_K,
             QuantType::Q6_K,
+            QuantType::IQ2_XXS,
+            QuantType::IQ2_XS,
+            QuantType::IQ2_S,
+            QuantType::IQ1_S,
+            QuantType::IQ1_M,
+            QuantType::IQ3_XXS,
+            QuantType::IQ3_S,
+            QuantType::IQ4_XS,
         ] {
             assert!(DoryRecipe::is_supported_quant(q));
         }
@@ -2427,6 +2438,545 @@ mod tests {
                 assert!(
                     diff <= 1e-6,
                     "worker partition {workers:?} drifted {diff} beyond Miri libm ULP jitter"
+                );
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "populates compact end-to-end Inkling2 tensor fixtures for unit tests"
+    )]
+    fn build_compact_inkling2_weights(
+        recipe: &Inkling2Recipe,
+        with_loop_ctrl: bool,
+        with_step_gates: bool,
+    ) -> OwnedTestWeights {
+        let mut w = OwnedTestWeights::new();
+        let hidden = recipe.hidden_dim as usize;
+        let ffn = recipe.ffn_dim as usize;
+        let q_dim = (recipe.num_heads as usize) * (recipe.head_dim as usize);
+        let kv_dim = (recipe.num_kv_heads as usize) * (recipe.head_dim as usize);
+        let n_heads = recipe.num_heads as usize;
+        let n_kv = recipe.num_kv_heads as usize;
+        let n_conv = recipe.shortconv_l_cache as usize;
+        let n_rel = recipe.relative_length as usize;
+        let rel_extent = recipe.relative_extent as usize;
+        let vocab_p = recipe.vocab_size_padded;
+
+        w.upsert(
+            "token_embd.weight",
+            QuantType::F32,
+            vec![hidden, vocab_p],
+            det_f32_matrix(vocab_p, hidden, 0.12),
+        );
+        w.upsert(
+            "tok_norm.weight",
+            QuantType::F32,
+            vec![hidden],
+            encode_f32_slice(&vec![1.0_f32; hidden]),
+        );
+        w.upsert(
+            "output_norm.weight",
+            QuantType::F32,
+            vec![hidden],
+            encode_f32_slice(&vec![1.0_f32; hidden]),
+        );
+        w.upsert(
+            "output_res_query.weight",
+            QuantType::F32,
+            vec![hidden],
+            det_f32_matrix(1, hidden, 0.05),
+        );
+        w.upsert(
+            "output.weight",
+            QuantType::F32,
+            vec![hidden, vocab_p],
+            det_f32_matrix(vocab_p, hidden, 0.14),
+        );
+
+        for il in 0..recipe.num_layers as usize {
+            let is_swa = recipe.layer_is_swa(il);
+            if is_swa {
+                w.upsert(
+                    &format!("blk.{il}.attn_norm.weight"),
+                    QuantType::F32,
+                    vec![hidden],
+                    encode_f32_slice(&vec![1.0_f32; hidden]),
+                );
+                w.upsert(
+                    &format!("blk.{il}.attn_res_query.weight"),
+                    QuantType::F32,
+                    vec![hidden, 1],
+                    det_f32_matrix(1, hidden, 0.04),
+                );
+            } else {
+                w.upsert(
+                    &format!("blk.{il}.attn_q_inp_norm.weight"),
+                    QuantType::F32,
+                    vec![hidden],
+                    encode_f32_slice(&vec![1.0_f32; hidden]),
+                );
+                w.upsert(
+                    &format!("blk.{il}.attn_k_inp_norm.weight"),
+                    QuantType::F32,
+                    vec![hidden],
+                    encode_f32_slice(&vec![1.0_f32; hidden]),
+                );
+                w.upsert(
+                    &format!("blk.{il}.attn_v_inp_norm.weight"),
+                    QuantType::F32,
+                    vec![hidden],
+                    encode_f32_slice(&vec![1.0_f32; hidden]),
+                );
+                w.upsert(
+                    &format!("blk.{il}.attn_res_query.weight"),
+                    QuantType::F32,
+                    vec![hidden, 3],
+                    det_f32_matrix(3, hidden, 0.04),
+                );
+            }
+            w.upsert(
+                &format!("blk.{il}.attn_q.weight"),
+                QuantType::F32,
+                vec![hidden, q_dim],
+                det_f32_matrix(q_dim, hidden, 0.08),
+            );
+            w.upsert(
+                &format!("blk.{il}.attn_k.weight"),
+                QuantType::F32,
+                vec![hidden, kv_dim],
+                det_f32_matrix(kv_dim, hidden, 0.07),
+            );
+            w.upsert(
+                &format!("blk.{il}.attn_v.weight"),
+                QuantType::F32,
+                vec![hidden, kv_dim],
+                det_f32_matrix(kv_dim, hidden, 0.06),
+            );
+            w.upsert(
+                &format!("blk.{il}.attn_output.weight"),
+                QuantType::F32,
+                vec![q_dim, hidden],
+                det_f32_matrix(hidden, q_dim, 0.08),
+            );
+            w.upsert(
+                &format!("blk.{il}.attn_sink_proj.weight"),
+                QuantType::F32,
+                vec![hidden, n_heads],
+                det_f32_matrix(n_heads, hidden, 0.03),
+            );
+            w.upsert(
+                &format!("blk.{il}.attn_rel.weight"),
+                QuantType::F32,
+                vec![hidden, n_rel * n_heads],
+                det_f32_matrix(n_rel * n_heads, hidden, 0.04),
+            );
+            w.upsert(
+                &format!("blk.{il}.attn_rel_bias.weight"),
+                QuantType::F32,
+                vec![n_rel, rel_extent],
+                det_f32_matrix(rel_extent, n_rel, 0.02),
+            );
+            w.upsert(
+                &format!("blk.{il}.attn_k_conv.weight"),
+                QuantType::F32,
+                vec![n_conv, kv_dim],
+                det_f32_matrix(kv_dim, n_conv, 0.1),
+            );
+            w.upsert(
+                &format!("blk.{il}.attn_v_conv.weight"),
+                QuantType::F32,
+                vec![n_conv, kv_dim],
+                det_f32_matrix(kv_dim, n_conv, 0.1),
+            );
+            w.upsert(
+                &format!("blk.{il}.attn_k_conv_proj.weight"),
+                QuantType::F32,
+                vec![hidden, n_conv * n_kv],
+                det_f32_matrix(n_conv * n_kv, hidden, 0.04),
+            );
+            w.upsert(
+                &format!("blk.{il}.attn_v_conv_proj.weight"),
+                QuantType::F32,
+                vec![hidden, n_conv * n_kv],
+                det_f32_matrix(n_conv * n_kv, hidden, 0.04),
+            );
+            w.upsert(
+                &format!("blk.{il}.attn_post_conv.weight"),
+                QuantType::F32,
+                vec![n_conv, hidden],
+                det_f32_matrix(hidden, n_conv, 0.1),
+            );
+            w.upsert(
+                &format!("blk.{il}.ffn_norm.weight"),
+                QuantType::F32,
+                vec![hidden],
+                encode_f32_slice(&vec![1.0_f32; hidden]),
+            );
+            w.upsert(
+                &format!("blk.{il}.ffn_res_query.weight"),
+                QuantType::F32,
+                vec![hidden],
+                det_f32_matrix(1, hidden, 0.04),
+            );
+            w.upsert(
+                &format!("blk.{il}.ffn_post_conv.weight"),
+                QuantType::F32,
+                vec![n_conv, hidden],
+                det_f32_matrix(hidden, n_conv, 0.1),
+            );
+
+            if recipe.num_experts > 0 {
+                let expert_count = recipe.num_experts as usize;
+                w.upsert(
+                    &format!("blk.{il}.ffn_gate_inp.weight"),
+                    QuantType::F32,
+                    vec![hidden, expert_count],
+                    det_f32_matrix(expert_count, hidden, 0.05),
+                );
+                w.upsert(
+                    &format!("blk.{il}.ffn_exp_probs_b.bias"),
+                    QuantType::F32,
+                    vec![expert_count],
+                    encode_f32_slice(&vec![0.01_f32; expert_count]),
+                );
+                w.upsert(
+                    &format!("blk.{il}.ffn_gate_up_exps.weight"),
+                    QuantType::F32,
+                    vec![hidden, 2 * ffn, expert_count],
+                    det_f32_matrix(expert_count * 2 * ffn, hidden, 0.06),
+                );
+                w.upsert(
+                    &format!("blk.{il}.ffn_down_exps.weight"),
+                    QuantType::F32,
+                    vec![ffn, hidden, expert_count],
+                    det_f32_matrix(expert_count * hidden, ffn, 0.06),
+                );
+            } else {
+                w.upsert(
+                    &format!("blk.{il}.ffn_gate.weight"),
+                    QuantType::F32,
+                    vec![hidden, ffn],
+                    det_f32_matrix(ffn, hidden, 0.06),
+                );
+                w.upsert(
+                    &format!("blk.{il}.ffn_up.weight"),
+                    QuantType::F32,
+                    vec![hidden, ffn],
+                    det_f32_matrix(ffn, hidden, 0.06),
+                );
+                w.upsert(
+                    &format!("blk.{il}.ffn_down.weight"),
+                    QuantType::F32,
+                    vec![ffn, hidden],
+                    det_f32_matrix(hidden, ffn, 0.06),
+                );
+            }
+
+            if recipe.architecture == "inkling2_loop"
+                && il >= recipe.loop_start as usize
+                && il < recipe.loop_end as usize
+            {
+                if with_loop_ctrl {
+                    let rank = (recipe.loop_gate_rank as usize).max(2);
+                    w.upsert(
+                        &format!("blk.{il}.loop_msg_query.weight"),
+                        QuantType::F32,
+                        vec![hidden, 4],
+                        det_f32_matrix(4, hidden, 0.04),
+                    );
+                    for branch in ["q", "k", "v", "ffn"] {
+                        w.upsert(
+                            &format!("blk.{il}.loop_{branch}_ctrl_down.weight"),
+                            QuantType::F32,
+                            vec![2 * hidden, rank],
+                            det_f32_matrix(rank, 2 * hidden, 0.05),
+                        );
+                        w.upsert(
+                            &format!("blk.{il}.loop_{branch}_ctrl_gain.weight"),
+                            QuantType::F32,
+                            vec![rank, hidden],
+                            det_f32_matrix(hidden, rank, 0.05),
+                        );
+                        w.upsert(
+                            &format!("blk.{il}.loop_{branch}_ctrl_forget.weight"),
+                            QuantType::F32,
+                            vec![rank, hidden],
+                            det_f32_matrix(hidden, rank, 0.05),
+                        );
+                    }
+                }
+                if with_step_gates {
+                    for step in 1..recipe.loop_count {
+                        w.upsert(
+                            &format!("blk.{il}.attn_gate.{step}.weight"),
+                            QuantType::F32,
+                            vec![hidden, hidden],
+                            det_f32_matrix(hidden, hidden, 0.05),
+                        );
+                        w.upsert(
+                            &format!("blk.{il}.ffn_loop_gate.{step}.weight"),
+                            QuantType::F32,
+                            vec![hidden, hidden],
+                            det_f32_matrix(hidden, hidden, 0.05),
+                        );
+                    }
+                }
+            }
+        }
+
+        w
+    }
+
+    #[test]
+    fn test_inkling2_gguf_hydration_and_forward_prefill_decode() {
+        use jero_core::{
+            GgufArray, GgufFile, GgufValue, test_helpers::create_synthetic_gguf_v3_with_kvs,
+        };
+
+        let kvs = [
+            ("inkling2.block_count", GgufValue::Uint32(2)),
+            ("inkling2.embedding_length", GgufValue::Uint32(32)),
+            ("inkling2.expert_feed_forward_length", GgufValue::Uint32(16)),
+            ("inkling2.attention.head_count", GgufValue::Uint32(4)),
+            ("inkling2.attention.head_count_kv", GgufValue::Uint32(2)),
+            ("inkling2.attention.key_length", GgufValue::Uint32(8)),
+            ("inkling2.expert_count", GgufValue::Uint32(2)),
+            ("inkling2.expert_used_count", GgufValue::Uint32(1)),
+            ("inkling2.expert_weights_scale", GgufValue::Float32(1.0)),
+            (
+                "inkling2.attention.layer_norm_rms_epsilon",
+                GgufValue::Float32(1.0e-6),
+            ),
+            ("inkling2.attention.qk_clip", GgufValue::Float32(1.5)),
+            ("inkling2.attention.relative_length", GgufValue::Uint32(4)),
+            ("inkling2.attention.relative_extent", GgufValue::Uint32(8)),
+            ("inkling2.attention.relative_clip", GgufValue::Float32(1.25)),
+            ("inkling2.attention.log_scale_floor", GgufValue::Uint32(4)),
+            (
+                "inkling2.attention.log_scale_alpha",
+                GgufValue::Float32(0.1),
+            ),
+            ("inkling2.attn_res.block_size", GgufValue::Uint32(1)),
+            ("inkling2.shortconv.l_cache", GgufValue::Uint32(3)),
+            ("inkling2.attention.sliding_window", GgufValue::Uint32(4)),
+            (
+                "inkling2.attention.sliding_window_pattern",
+                GgufValue::Array(GgufArray::Bool(vec![true, false])),
+            ),
+            ("inkling2.activation.situ_beta", GgufValue::Float32(1.0)),
+            (
+                "inkling2.activation.situ_linear_beta",
+                GgufValue::Float32(2.0),
+            ),
+            ("inkling2.final_logit_softcapping", GgufValue::Float32(5.0)),
+            ("inkling2.vocab_size", GgufValue::Uint32(16)),
+            ("inkling2.vocab_size_unpadded", GgufValue::Uint32(12)),
+        ];
+        let gguf_bytes = create_synthetic_gguf_v3_with_kvs("inkling2", 32, &kvs, &[]);
+        let gguf = GgufFile::parse(&gguf_bytes).unwrap();
+        let recipe = Inkling2Recipe::from_gguf(&gguf).unwrap();
+        assert_eq!(recipe.architecture_id(), "inkling2");
+        assert_eq!(recipe.vocab_size_padded, 16);
+        assert_eq!(recipe.vocab_size_unpadded, 12);
+        assert!(recipe.layer_is_swa(0));
+        assert!(!recipe.layer_is_swa(1));
+
+        let weights = build_compact_inkling2_weights(&recipe, false, false);
+        recipe.validate_model(gguf.metadata(), &weights).unwrap();
+
+        let n_ctx = 16;
+        let kv_len = recipe
+            .kv_geometry(n_ctx)
+            .unwrap()
+            .required_f32_len()
+            .unwrap();
+        let mut kv = vec![0.0_f32; kv_len];
+        let mut logits = vec![99.0_f32; 16];
+        {
+            let mut ctx = ExecutionContext::new(&[1, 3, 5], n_ctx, &mut logits, &mut kv).unwrap();
+            recipe.prefill_step(&mut ctx, &weights).unwrap();
+            assert_eq!(ctx.position(), 3);
+        }
+        assert!(logits[..12].iter().all(|v| v.is_finite() && v.abs() <= 5.0));
+        assert!(logits[12..16].iter().all(|&v| v == 0.0));
+
+        let hits_before = scale_cache_hits();
+        {
+            let mut ctx = ExecutionContext::new(&[], n_ctx, &mut logits, &mut kv)
+                .unwrap()
+                .with_position(3)
+                .unwrap();
+            ctx.prepare_decode(2).unwrap();
+            recipe.decode_step(&mut ctx, &weights).unwrap();
+            assert_eq!(ctx.position(), 4);
+        }
+        assert!(logits[..12].iter().all(|v| v.is_finite() && v.abs() <= 5.0));
+        // Repeated decode of the same scale vector exercises OnceLock 1D scale caching.
+        let hits_after_prev = scale_cache_hits();
+        let _ = AlignedF32Vec::decode_tensor(&weights, "tok_norm.weight", 32).unwrap();
+        assert!(scale_cache_hits() > hits_after_prev && scale_cache_hits() > hits_before);
+    }
+
+    fn run_inkling2_loop_smoke(
+        recipe: &Inkling2Recipe,
+        kv_len: usize,
+        with_ctrl: bool,
+        with_gates: bool,
+    ) {
+        let weights = build_compact_inkling2_weights(recipe, with_ctrl, with_gates);
+        let mut kv = vec![0.0_f32; kv_len];
+        let mut logits = vec![0.0_f32; 12];
+        let mut ctx = ExecutionContext::new(&[0, 2], 16, &mut logits, &mut kv).unwrap();
+        recipe.prefill_step(&mut ctx, &weights).unwrap();
+        assert_eq!(ctx.position(), 2);
+        ctx.prepare_decode(4).unwrap();
+        recipe.decode_step(&mut ctx, &weights).unwrap();
+        assert_eq!(ctx.position(), 3);
+        assert!(logits.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn test_inkling2_loop_multi_pass_cache_slots_and_gates() {
+        use jero_core::{
+            GgufArray, GgufFile, GgufValue, test_helpers::create_synthetic_gguf_v3_with_kvs,
+        };
+
+        let kvs = [
+            ("inkling2_loop.block_count", GgufValue::Uint32(3)),
+            ("inkling2_loop.embedding_length", GgufValue::Uint32(32)),
+            (
+                "inkling2_loop.expert_feed_forward_length",
+                GgufValue::Uint32(16),
+            ),
+            ("inkling2_loop.attention.head_count", GgufValue::Uint32(4)),
+            (
+                "inkling2_loop.attention.head_count_kv",
+                GgufValue::Uint32(2),
+            ),
+            ("inkling2_loop.attention.key_length", GgufValue::Uint32(8)),
+            ("inkling2_loop.expert_count", GgufValue::Uint32(0)),
+            (
+                "inkling2_loop.attention.layer_norm_rms_epsilon",
+                GgufValue::Float32(1.0e-6),
+            ),
+            ("inkling2_loop.attention.qk_clip", GgufValue::Float32(1.2)),
+            (
+                "inkling2_loop.attention.relative_length",
+                GgufValue::Uint32(4),
+            ),
+            (
+                "inkling2_loop.attention.relative_extent",
+                GgufValue::Uint32(8),
+            ),
+            (
+                "inkling2_loop.attention.relative_clip",
+                GgufValue::Float32(1.2),
+            ),
+            (
+                "inkling2_loop.attention.log_scale_floor",
+                GgufValue::Uint32(4),
+            ),
+            (
+                "inkling2_loop.attention.log_scale_alpha",
+                GgufValue::Float32(0.05),
+            ),
+            ("inkling2_loop.attn_res.block_size", GgufValue::Uint32(1)),
+            ("inkling2_loop.shortconv.l_cache", GgufValue::Uint32(3)),
+            (
+                "inkling2_loop.attention.sliding_window_pattern",
+                GgufValue::Array(GgufArray::Bool(vec![false, false, false])),
+            ),
+            (
+                "inkling2_loop.activation.situ_beta",
+                GgufValue::Float32(1.0),
+            ),
+            (
+                "inkling2_loop.activation.situ_linear_beta",
+                GgufValue::Float32(0.0),
+            ),
+            ("inkling2_loop.vocab_size", GgufValue::Uint32(12)),
+            ("inkling2_loop.loop.start", GgufValue::Uint32(1)),
+            ("inkling2_loop.loop.end", GgufValue::Uint32(2)),
+            ("inkling2_loop.loop.count", GgufValue::Uint32(3)),
+            ("inkling2_loop.loop.gate_rank", GgufValue::Uint32(4)),
+        ];
+        let gguf_bytes = create_synthetic_gguf_v3_with_kvs("inkling2_loop", 32, &kvs, &[]);
+        let gguf = GgufFile::parse(&gguf_bytes).unwrap();
+        let recipe = Inkling2Recipe::from_gguf(&gguf).unwrap();
+        assert_eq!(recipe.architecture_id(), "inkling2_loop");
+        assert_eq!(recipe.cache_slot_count(), 5);
+        assert_eq!(recipe.cache_slot_for(0, 1), 1);
+        assert_eq!(recipe.cache_slot_for(1, 1), 3);
+        assert_eq!(recipe.cache_slot_for(2, 1), 4);
+
+        let kv_len = recipe.kv_geometry(16).unwrap().required_f32_len().unwrap();
+        run_inkling2_loop_smoke(&recipe, kv_len, true, false);
+        run_inkling2_loop_smoke(&recipe, kv_len, false, true);
+    }
+
+    #[cfg(feature = "with-kernels")]
+    #[test]
+    fn test_dory_iq_quants_cached_weight_and_prequant_batch() {
+        use jero_kernels_rvv::PreQuantizedInput;
+
+        let cols = 256_usize;
+        let rows = 2_usize;
+        let iq_formats = [
+            (QuantType::IQ2_XXS, 66_usize),
+            (QuantType::IQ2_XS, 74_usize),
+            (QuantType::IQ2_S, 82_usize),
+            (QuantType::IQ1_S, 50_usize),
+            (QuantType::IQ1_M, 56_usize),
+            (QuantType::IQ3_XXS, 98_usize),
+            (QuantType::IQ3_S, 110_usize),
+            (QuantType::IQ4_XS, 136_usize),
+        ];
+        let act: Vec<f32> = (0..2 * cols)
+            .map(|i| {
+                #[expect(clippy::cast_precision_loss, reason = "small test vector index")]
+                let v = ((i % 19) as f32 - 9.0) * 0.05;
+                v
+            })
+            .collect();
+        let mut batch_act = DoryBatchAct::new();
+        batch_act.prepare_into(&act, 2, cols).unwrap();
+        let mut prequant = PreQuantizedInput::new();
+        prequant.begin_batch(2, cols);
+
+        for (q, block_bytes) in iq_formats {
+            assert!(DoryRecipe::is_supported_quant(q));
+            let mut raw = vec![0_u8; rows * block_bytes];
+            for (idx, b) in raw.iter_mut().enumerate() {
+                *b = u8::try_from((idx * 7 + 17) & 0x3F).unwrap();
+            }
+            let shape = [cols, rows];
+            let view = TensorView::from_bytes("iq.weight", q, &shape, 0, &raw).unwrap();
+            let cached = DoryCachedWeight::from_tensor_view(&view, rows, cols).unwrap();
+            assert!(cached.is_raw_iq(), "{q} should use streaming raw IQ cache");
+
+            let mut out_m1_row0 = vec![0.0_f32; rows];
+            let mut out_m1_row1 = vec![0.0_f32; rows];
+            cached.project_f32(&mut out_m1_row0, &act[..cols]).unwrap();
+            cached.project_f32(&mut out_m1_row1, &act[cols..]).unwrap();
+
+            let mut out_batch = vec![0.0_f32; 2 * rows];
+            cached
+                .project_batch_with_prequant(&mut out_batch, &batch_act, &mut prequant)
+                .unwrap();
+            for r in 0..rows {
+                assert!(
+                    (out_batch[r] - out_m1_row0[r]).abs() <= 0.15,
+                    "{q} batch row 0 col {r} mismatch: {} vs {}",
+                    out_batch[r],
+                    out_m1_row0[r]
+                );
+                assert!(
+                    (out_batch[rows + r] - out_m1_row1[r]).abs() <= 0.15,
+                    "{q} batch row 1 col {r} mismatch: {} vs {}",
+                    out_batch[rows + r],
+                    out_m1_row1[r]
                 );
             }
         }
