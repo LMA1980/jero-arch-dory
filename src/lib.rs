@@ -3067,4 +3067,69 @@ mod tests {
             .expect("IQ4_NL streaming GEMV");
         assert!(out.iter().all(|v| v.is_finite()));
     }
+
+    #[test]
+    fn test_inkling2_loop_from_gguf_parses_array_head_counts_and_key_length() {
+        use jero_core::{
+            GgufArray, GgufFile, GgufValue, test_helpers::create_synthetic_gguf_v3_with_kvs,
+        };
+
+        let head_arr = vec![24_u32; 24];
+        let kv_head_arr = vec![8_u32; 24];
+        let kvs = [
+            ("inkling2_loop.block_count", GgufValue::Uint32(24)),
+            ("inkling2_loop.embedding_length", GgufValue::Uint32(2304)),
+            ("inkling2_loop.feed_forward_length", GgufValue::Uint32(1152)),
+            (
+                "inkling2_loop.expert_feed_forward_length",
+                GgufValue::Uint32(1152),
+            ),
+            ("inkling2_loop.expert_count", GgufValue::Uint32(128)),
+            ("inkling2_loop.expert_used_count", GgufValue::Uint32(8)),
+            (
+                "inkling2_loop.attention.head_count",
+                GgufValue::Array(GgufArray::Uint32(head_arr)),
+            ),
+            (
+                "inkling2_loop.attention.head_count_kv",
+                GgufValue::Array(GgufArray::Uint32(kv_head_arr)),
+            ),
+            (
+                "inkling2_loop.attention.key_length",
+                GgufValue::Array(GgufArray::Uint32(vec![128_u32; 24])),
+            ),
+            (
+                "inkling2_loop.attention.relative_length",
+                GgufValue::Uint32(16),
+            ),
+            (
+                "inkling2_loop.attention.relative_extent",
+                GgufValue::Uint32(1024),
+            ),
+            (
+                "inkling2_loop.attention.sliding_window",
+                GgufValue::Uint32(1024),
+            ),
+            ("inkling2_loop.attn_res.block_size", GgufValue::Uint32(6)),
+            ("inkling2_loop.shortconv.l_cache", GgufValue::Uint32(4)),
+            ("inkling2_loop.loop.start", GgufValue::Uint32(6)),
+            ("inkling2_loop.loop.end", GgufValue::Uint32(18)),
+            ("inkling2_loop.loop.count", GgufValue::Uint32(3)),
+            ("inkling2_loop.loop.gate_rank", GgufValue::Uint32(64)),
+        ];
+        let bytes = create_synthetic_gguf_v3_with_kvs(
+            "inkling2_loop",
+            2304,
+            &kvs,
+            &[("blk.0.attn_q.weight", QuantType::Q8_0, &[32, 32])],
+        );
+        let gguf = GgufFile::parse(&bytes).unwrap();
+        let recipe = Inkling2Recipe::from_gguf(&gguf).expect("array head counts must parse");
+        assert_eq!(recipe.num_heads, 24);
+        assert_eq!(recipe.num_kv_heads, 8);
+        assert_eq!(recipe.head_dim, 128);
+        assert_eq!(recipe.num_heads * recipe.head_dim, 3072);
+        assert_eq!(recipe.relative_length, 16);
+        assert_eq!(recipe.relative_extent, 1024);
+    }
 }

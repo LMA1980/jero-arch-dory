@@ -303,6 +303,10 @@ impl Inkling2Recipe {
     ///
     /// Returns [`K3Error::CapabilityMismatch`] if `gguf.architecture()` is not `"inkling2"` or
     /// `"inkling2_loop"`, or if required parameters fail validation.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "hydrates all inkling2/inkling2_loop scalar and array GGUF metadata fields in one pass"
+    )]
     pub fn from_gguf(gguf: &GgufFile<'_>) -> Result<Self, K3Error> {
         let arch = gguf.architecture();
         if !matches!(arch, "inkling2" | "inkling2_loop") {
@@ -321,6 +325,26 @@ impl Inkling2Recipe {
             "inkling2"
         };
 
+        if let Some(hq) =
+            read_u32_or_first_arr(gguf, arch, "attention.head_count").filter(|&v| v > 0)
+        {
+            recipe.num_heads = hq;
+        }
+        if let Some(hkv) =
+            read_u32_or_first_arr(gguf, arch, "attention.head_count_kv").filter(|&v| v > 0)
+        {
+            recipe.num_kv_heads = hkv;
+        }
+        if let Some(kd) = read_u32_or_first_arr(gguf, arch, "attention.key_length")
+            .or_else(|| read_u32_or_first_arr(gguf, arch, "attention.key_length_swa"))
+            .filter(|&v| v >= 2)
+        {
+            recipe.head_dim = kd;
+        } else if gguf.metadata().key_length().is_none()
+            && let Some(d) = recipe.hidden_dim.checked_div(recipe.num_heads)
+        {
+            recipe.head_dim = d.max(2);
+        }
         if let Some(ffn) = read_u32_or_first_arr(gguf, arch, "expert_feed_forward_length")
             .or_else(|| read_u32_or_first_arr(gguf, arch, "feed_forward_length"))
             .filter(|&v| v > 0)
@@ -338,10 +362,16 @@ impl Inkling2Recipe {
         if let Some(v) = read_positive_u32(gguf, arch, "shortconv.l_cache") {
             recipe.shortconv_l_cache = v;
         }
-        if let Some(v) = read_positive_u32(gguf, arch, "attention.relative_length") {
+        if let Some(v) = read_u32_or_first_arr(gguf, arch, "attention.relative_length")
+            .or_else(|| read_u32_or_first_arr(gguf, arch, "relative_length"))
+            .filter(|&v| v > 0)
+        {
             recipe.relative_length = v;
         }
-        if let Some(v) = read_positive_u32(gguf, arch, "attention.relative_extent") {
+        if let Some(v) = read_u32_or_first_arr(gguf, arch, "attention.relative_extent")
+            .or_else(|| read_u32_or_first_arr(gguf, arch, "relative_extent"))
+            .filter(|&v| v > 0)
+        {
             recipe.relative_extent = v;
         }
         if let Some(v) = read_positive_f32(gguf, arch, "attention.relative_clip") {
