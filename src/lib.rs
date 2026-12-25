@@ -1,11 +1,22 @@
 //! `jero-arch-dory`: NVIDIA Nemotron-Labs Dory1.0 looped latent-recurrent nGPT architecture recipe
 //! for the `SpacemiT` K3 platform.
 
+pub mod dory2;
 pub mod inkling2;
 pub mod physical_cache;
 mod quant;
 pub mod recipe;
 
+pub use dory2::{
+    CANONICAL_DORY2_LAYER_PATTERN, DORY2_BOS_TOKEN, DORY2_BOS_TOKEN_ID, DORY2_DEFAULT_RMS_EPS,
+    DORY2_DEFAULT_ROPE_THETA, DORY2_DEFAULT_VOCAB_SIZE, DORY2_EOS_TOKEN, DORY2_EOS_TOKEN_ID,
+    DORY2_IM_START_TOKEN, DORY2_IM_START_TOKEN_ID, DORY2_L2_EPS, DORY2_MAX_HOUSEHOLDER,
+    DORY2_PAD_TOKEN, DORY2_PAD_TOKEN_ID, DORY2_THINK_CLOSE_TOKEN, DORY2_THINK_CLOSE_TOKEN_ID,
+    DORY2_THINK_OPEN_TOKEN, DORY2_THINK_OPEN_TOKEN_ID, Dory2PhysicalCache, Dory2Recipe,
+    Dory2RecurrentState, Dory2SubLayerKind, apply_adaptive_delta_state_update,
+    grouped_rmsnorm_rows, relu2_in_place, rmsnorm_rows, sigmoid_f32, silu_f32,
+    sinusoidal_loop_embedding, softplus_f32,
+};
 pub use inkling2::Inkling2Recipe;
 pub use physical_cache::{
     AlignedF32Block, AlignedF32Vec, DORY_BOS_TOKEN, DORY_EOS_TOKEN, DORY_IM_START_TOKEN,
