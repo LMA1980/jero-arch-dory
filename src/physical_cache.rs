@@ -154,6 +154,8 @@ pub(crate) const fn is_iq_streaming_quant(quant: QuantType) -> bool {
             | QuantType::IQ3_XXS
             | QuantType::IQ3_S
             | QuantType::IQ4_XS
+            | QuantType::NVFP4
+            | QuantType::MXFP8
     )
 }
 
@@ -464,6 +466,7 @@ pub struct DoryCachedWeight {
     rows: usize,
     cols: usize,
     byte_len: usize,
+    nvfp4_global_scale: f32,
     blocks: Vec<RawAligned128>,
 }
 
@@ -510,12 +513,39 @@ impl DoryCachedWeight {
         expected_rows: usize,
         expected_cols: usize,
     ) -> Result<Self, K3Error> {
+        Self::from_tensor_view_with_scale(view, expected_rows, expected_cols, 1.0_f32)
+    }
+
+    /// Repacks or stores a 2D weight tensor view with expected `(expected_rows, expected_cols)`
+    /// into `128-byte`-aligned storage, attaching `nvfp4_global_scale` for `QuantType::NVFP4`
+    /// streaming micro-blocks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`K3Error::CapabilityMismatch`] if `view.quant()` is unsupported by `DoryRecipe`
+    /// or `nvfp4_global_scale` is non-finite for `NVFP4`, or [`K3Error::TensorBoundsError`] on
+    /// dimension or backing byte mismatches.
+    pub fn from_tensor_view_with_scale(
+        view: &TensorView<'_>,
+        expected_rows: usize,
+        expected_cols: usize,
+        nvfp4_global_scale: f32,
+    ) -> Result<Self, K3Error> {
         if !DoryRecipe::is_supported_quant(view.quant()) {
             return Err(K3Error::unsupported_tensor_quant(
                 "dory",
                 view.name(),
                 view.quant(),
             ));
+        }
+        if view.quant() == QuantType::NVFP4 && !nvfp4_global_scale.is_finite() {
+            return Err(K3Error::CapabilityMismatch {
+                architecture: "dory".to_owned(),
+                reason: format!(
+                    "non-finite NVFP4 global_scale ({nvfp4_global_scale}) for tensor '{}'",
+                    view.name()
+                ),
+            });
         }
         quant::validate_2d_dims(view, expected_rows, expected_cols)?;
 
@@ -564,15 +594,17 @@ impl DoryCachedWeight {
             rows: expected_rows,
             cols: expected_cols,
             byte_len,
+            nvfp4_global_scale,
             blocks,
         })
     }
 
-    /// Loads `tensor_name` from `weights` and repacks it for `(expected_rows, expected_cols)`.
+    /// Loads `tensor_name` from `weights` and repacks or stages it for `(expected_rows, expected_cols)`,
+    /// resolving optional `<tensor>.weight_scale_2` global scale when quantized as `NVFP4`.
     ///
     /// # Errors
     ///
-    /// Returns [`K3Error`] if `tensor_name` is missing or invalid.
+    /// Returns [`K3Error`] if `tensor_name` is missing, invalid, or has a non-finite `NVFP4` scale.
     pub fn load_from_weights(
         weights: &dyn ModelWeights,
         tensor_name: &str,
@@ -580,7 +612,18 @@ impl DoryCachedWeight {
         expected_cols: usize,
     ) -> Result<Self, K3Error> {
         let view = weights.tensor(tensor_name)?;
-        Self::from_tensor_view(&view, expected_rows, expected_cols)
+        let global_scale = if view.quant() == QuantType::NVFP4 {
+            quant::resolve_nvfp4_global_scale(weights, view.name())?
+        } else {
+            1.0_f32
+        };
+        Self::from_tensor_view_with_scale(&view, expected_rows, expected_cols, global_scale)
+    }
+
+    /// Returns the global `NVFP4` scale multiplier (`1.0` for non-`NVFP4` or unscaled tensors).
+    #[must_use]
+    pub const fn nvfp4_global_scale(&self) -> f32 {
+        self.nvfp4_global_scale
     }
 
     /// Borrows the underlying [`jero_kernels_rvv::RepackedWeight`] (`with-kernels` feature).
@@ -654,6 +697,7 @@ impl DoryCachedWeight {
             total_rows: self.rows,
             cols: self.cols,
             raw: payload,
+            nvfp4_global_scale: self.nvfp4_global_scale,
         }
     }
 
@@ -804,7 +848,11 @@ impl DoryCachedWeight {
             let act_bytes = quant::m1_act_scratch_bytes(self.cols);
             let mut ws = ScratchWorkspace::new(act_bytes.max(128))?;
             let scope = ws.scope();
-            let act_raw = scope.alloc_u8(act_bytes)?;
+            let act_raw = if act_bytes > 0 {
+                scope.alloc_u8(act_bytes)?
+            } else {
+                &mut []
+            };
             let act = quant::prepare_m1_activation(input, self.quant, act_raw)?;
             quant::project_raw_rows_partitioned(output, raw_mat, &act, workers)
         }
@@ -909,6 +957,20 @@ impl DoryCachedWeight {
             TensorView::from_bytes(&self.tensor_name, self.quant, &shape_2d, 0, raw_mat.raw)?;
         #[cfg(not(miri))]
         {
+            if quant::is_microfp_quant(self.quant) {
+                let workers = quant::effective_worker_count(None);
+                for r in 0..m {
+                    let x_row = &input[r * self.cols..(r + 1) * self.cols];
+                    let y_row = &mut output[r * self.rows..(r + 1) * self.rows];
+                    let act = quant::M1Activation {
+                        input: x_row,
+                        q8_0: &[],
+                        q8_k: &[],
+                    };
+                    quant::project_raw_rows_partitioned(y_row, raw_mat, &act, workers)?;
+                }
+                return Ok(());
+            }
             matmul_prequant_q8_parallel(output, &view, input, prequant, m)
         }
         #[cfg(miri)]
@@ -920,7 +982,11 @@ impl DoryCachedWeight {
             for r in 0..m {
                 ws.reset();
                 let scope = ws.scope();
-                let act_raw = scope.alloc_u8(act_bytes)?;
+                let act_raw = if act_bytes > 0 {
+                    scope.alloc_u8(act_bytes)?
+                } else {
+                    &mut []
+                };
                 let x_row = &input[r * self.cols..(r + 1) * self.cols];
                 let y_row = &mut output[r * self.rows..(r + 1) * self.rows];
                 let act = quant::prepare_m1_activation(x_row, self.quant, act_raw)?;
@@ -1646,6 +1712,8 @@ impl DoryStopMetadata {
 pub struct DoryPhysicalCache {
     sublayers: Vec<DoryPhysicalSubLayer>,
     has_output_weight: bool,
+    token_embd_nvfp4_scale: f32,
+    lm_head_nvfp4_scale: f32,
     output_scale: Option<AlignedF32Vec>,
     inv_freq_swa: AlignedF32Vec,
     inv_freq_full: AlignedF32Vec,
@@ -1727,6 +1795,26 @@ impl DoryPhysicalCache {
         let hidden_dim = (recipe.hidden_dim as usize).max(2);
         quant::warmup_f16_lut();
         let has_output_weight = weights.contains_tensor("output.weight");
+        let token_embd_nvfp4_scale = if weights.contains_tensor("token_embd.weight") {
+            let embd = weights.tensor("token_embd.weight")?;
+            if embd.quant() == QuantType::NVFP4 {
+                quant::resolve_nvfp4_global_scale(weights, embd.name())?
+            } else {
+                1.0_f32
+            }
+        } else {
+            1.0_f32
+        };
+        let lm_head_nvfp4_scale = if has_output_weight {
+            let lm = weights.tensor("output.weight")?;
+            if lm.quant() == QuantType::NVFP4 {
+                quant::resolve_nvfp4_global_scale(weights, lm.name())?
+            } else {
+                1.0_f32
+            }
+        } else {
+            token_embd_nvfp4_scale
+        };
         let output_scale = if weights.contains_tensor("output_scale.weight") {
             let vocab_rows = if has_output_weight {
                 quant::resolve_2d_dims(&weights.tensor("output.weight")?, hidden_dim)?.0
@@ -1751,6 +1839,8 @@ impl DoryPhysicalCache {
         Ok(Self {
             sublayers,
             has_output_weight,
+            token_embd_nvfp4_scale,
+            lm_head_nvfp4_scale,
             output_scale,
             inv_freq_swa,
             inv_freq_full,
@@ -1826,6 +1916,18 @@ impl DoryPhysicalCache {
     #[must_use]
     pub const fn has_output_weight(&self) -> bool {
         self.has_output_weight
+    }
+
+    /// Returns the resolved global `NVFP4` scale for `token_embd.weight` (`1.0` when absent or non-`NVFP4`).
+    #[must_use]
+    pub const fn token_embd_nvfp4_scale(&self) -> f32 {
+        self.token_embd_nvfp4_scale
+    }
+
+    /// Returns the resolved global `NVFP4` scale for `output.weight` / tied LM head (`1.0` when absent or non-`NVFP4`).
+    #[must_use]
+    pub const fn lm_head_nvfp4_scale(&self) -> f32 {
+        self.lm_head_nvfp4_scale
     }
 
     /// Borrows the aligned `ChatML` (`<|im_end|>`) and `<think>` stop-token metadata.
