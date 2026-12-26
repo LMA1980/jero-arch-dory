@@ -3,6 +3,7 @@
 
 pub mod dory2;
 pub mod inkling2;
+pub mod looped_variants;
 pub mod physical_cache;
 mod quant;
 pub mod recipe;
@@ -18,6 +19,12 @@ pub use dory2::{
     sinusoidal_loop_embedding, softplus_f32,
 };
 pub use inkling2::Inkling2Recipe;
+pub use looped_variants::{
+    DOMYNEDGE_DEFAULT_RMS_EPS, DOMYNEDGE_DEFAULT_ROPE_THETA, DOMYNEDGE_DEFAULT_SLIDING_WINDOW,
+    DOMYNEDGE_DEFAULT_VOCAB_SIZE, DOMYNEDGE_MAX_LOOPS, DomynEdgeRecipe, LoopedVariantCache,
+    RICURSIVE_DEFAULT_RMS_EPS, RICURSIVE_DEFAULT_ROPE_THETA, RICURSIVE_DEFAULT_VOCAB_SIZE,
+    RICURSIVE_MAX_LOOPS, RicursiveRecipe,
+};
 pub use physical_cache::{
     AlignedF32Block, AlignedF32Vec, DORY_BOS_TOKEN, DORY_EOS_TOKEN, DORY_IM_START_TOKEN,
     DORY_MEDIUM_REASONING_SUFFIX, DORY_THINK_CLOSE_TOKEN, DORY_THINK_OPEN_TOKEN, DoryBatchAct,
@@ -3142,5 +3149,222 @@ mod tests {
         assert_eq!(recipe.num_heads * recipe.head_dim, 3072);
         assert_eq!(recipe.relative_length, 16);
         assert_eq!(recipe.relative_extent, 1024);
+    }
+
+    fn encode_test_nvfp4_rows(rows: usize, cols: usize, fp8_scale: u8, nibble_seed: u8) -> Vec<u8> {
+        assert_eq!(cols % 16, 0);
+        let mut out = Vec::with_capacity(rows * (cols / 16) * 9);
+        for r in 0..rows {
+            for b in 0..(cols / 16) {
+                out.push(fp8_scale);
+                for i in 0..8 {
+                    let lo = nibble_seed
+                        .wrapping_add(u8::try_from((r + b + i) & 0xFF).expect("u8"))
+                        & 0x07;
+                    let hi = nibble_seed
+                        .wrapping_add(u8::try_from((r * 2 + b + i + 1) & 0xFF).expect("u8"))
+                        & 0x0F;
+                    out.push(lo | (hi << 4));
+                }
+            }
+        }
+        out
+    }
+
+    fn encode_test_mxfp8_rows(rows: usize, cols: usize, e8m0_scale: u8, elem_seed: u8) -> Vec<u8> {
+        assert_eq!(cols % 32, 0);
+        let mut out = Vec::with_capacity(rows * (cols / 32) * 33);
+        for r in 0..rows {
+            for b in 0..(cols / 32) {
+                out.push(e8m0_scale);
+                for i in 0..32 {
+                    // Stay inside valid finite E4M3FN encodings (avoid 0x7F/0xFF).
+                    let v = elem_seed
+                        .wrapping_add(u8::try_from((r * 3 + b + i) & 0xFF).expect("u8"))
+                        & 0x3E;
+                    out.push(v);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies NVFP4/MXFP8 block parity, non-finite scale rejection, and Dory forward pass"
+    )]
+    fn test_dory_nvfp4_mxfp8_streaming_and_non_finite_rejection() {
+        use jero_core::{decode_mxfp8_block, decode_nvfp4_block};
+
+        assert!(DoryRecipe::is_supported_quant(QuantType::NVFP4));
+        assert!(DoryRecipe::is_supported_quant(QuantType::MXFP8));
+        assert!(!DoryRecipe::is_supported_quant(QuantType::MXFP4));
+
+        // 1. Direct dot-product parity against jero_core block decoders with global_scale != 1.0.
+        let nv_raw = encode_test_nvfp4_rows(2, 32, 0x38, 1);
+        let nv_view =
+            TensorView::from_bytes("nv.weight", QuantType::NVFP4, &[32, 2], 0, &nv_raw).unwrap();
+        let nv_cached =
+            DoryCachedWeight::from_tensor_view_with_scale(&nv_view, 2, 32, 0.25).unwrap();
+        #[cfg(feature = "with-kernels")]
+        assert!(nv_cached.is_raw_iq());
+        assert_eq!(nv_cached.payload_ptr().align_offset(128), 0);
+
+        let inp: Vec<f32> = (0..32)
+            .map(|i| {
+                #[expect(clippy::cast_precision_loss, reason = "small index")]
+                {
+                    (i as f32) * 0.05 - 0.5
+                }
+            })
+            .collect();
+        let mut nv_out = [0.0_f32; 2];
+        nv_cached.project_f32(&mut nv_out, &inp).unwrap();
+        for (row, &got) in nv_out.iter().enumerate() {
+            let mut expected = 0.0_f32;
+            for blk in 0..2 {
+                let off = row * 18 + blk * 9;
+                let block: [u8; 9] = nv_raw[off..off + 9].try_into().unwrap();
+                let vals = decode_nvfp4_block(&block, 0.25);
+                for (w, &x) in vals.iter().zip(&inp[blk * 16..(blk + 1) * 16]) {
+                    expected += w * x;
+                }
+            }
+            assert!(
+                (got - expected).abs() < 1e-5,
+                "NVFP4 mismatch: {got} vs {expected}"
+            );
+        }
+
+        // MXFP8 dot-product parity.
+        let mx_raw = encode_test_mxfp8_rows(2, 32, 126, 0x20);
+        let mx_view =
+            TensorView::from_bytes("mx.weight", QuantType::MXFP8, &[32, 2], 0, &mx_raw).unwrap();
+        let mx_cached = DoryCachedWeight::from_tensor_view(&mx_view, 2, 32).unwrap();
+        #[cfg(feature = "with-kernels")]
+        assert!(mx_cached.is_raw_iq());
+        let mut mx_out = [0.0_f32; 2];
+        mx_cached.project_f32(&mut mx_out, &inp).unwrap();
+        for (row, &got) in mx_out.iter().enumerate() {
+            let block: [u8; 33] = mx_raw[row * 33..(row + 1) * 33].try_into().unwrap();
+            let vals = decode_mxfp8_block(&block);
+            let expected: f32 = vals.iter().zip(&inp).map(|(&w, &x)| w * x).sum();
+            assert!(
+                (got - expected).abs() < 1e-5,
+                "MXFP8 mismatch: {got} vs {expected}"
+            );
+        }
+
+        // 2. Non-finite global scales (F32, F16, BF16) and micro-block scales fail closed.
+        assert!(DoryCachedWeight::from_tensor_view_with_scale(&nv_view, 2, 32, f32::NAN).is_err());
+        assert!(
+            DoryCachedWeight::from_tensor_view_with_scale(&nv_view, 2, 32, f32::INFINITY).is_err()
+        );
+        let f16_nan_bytes = 0x7E00_u16.to_le_bytes();
+        let f16_nan_view =
+            TensorView::from_bytes("s", QuantType::F16, &[1], 0, &f16_nan_bytes).unwrap();
+        assert!(quant::decode_strict_scalar_f32(&f16_nan_view).is_err());
+        let bf16_inf_bytes = 0x7F80_u16.to_le_bytes();
+        let bf16_inf_view =
+            TensorView::from_bytes("s", QuantType::BF16, &[1], 0, &bf16_inf_bytes).unwrap();
+        assert!(quant::decode_strict_scalar_f32(&bf16_inf_view).is_err());
+
+        let mut bad_nv_raw = nv_raw.clone();
+        bad_nv_raw[0] = 0x7F; // E4M3FN NaN scale
+        let bad_nv_view =
+            TensorView::from_bytes("bad_nv", QuantType::NVFP4, &[32, 2], 0, &bad_nv_raw).unwrap();
+        let bad_nv_cached = DoryCachedWeight::from_tensor_view(&bad_nv_view, 2, 32).unwrap();
+        assert!(bad_nv_cached.project_f32(&mut nv_out, &inp).is_err());
+
+        let mut bad_mx_raw = mx_raw.clone();
+        bad_mx_raw[0] = 0xFF; // E8M0 NaN scale
+        let bad_mx_view =
+            TensorView::from_bytes("bad_mx", QuantType::MXFP8, &[32, 2], 0, &bad_mx_raw).unwrap();
+        let bad_mx_cached = DoryCachedWeight::from_tensor_view(&bad_mx_view, 2, 32).unwrap();
+        assert!(bad_mx_cached.project_f32(&mut mx_out, &inp).is_err());
+
+        // 3. Full DoryRecipe prefill/decode forward pass with NVFP4 (+weight_scale_2) & MXFP8.
+        let mut recipe = DoryRecipe::new().with_layer_pattern("S-*");
+        recipe.n_input_layers = 1;
+        recipe.n_recurrent_layers = 1;
+        recipe.n_output_layers = 1;
+        recipe.n_loops = 2;
+        recipe.hidden_dim = 32;
+        recipe.ffn_dim = 32;
+        recipe.num_heads = 2;
+        recipe.num_kv_heads = 1;
+        recipe.head_dim = 16;
+        recipe.vocab_size = 4;
+
+        let mut weights = OwnedTestWeights::for_recipe(&recipe, 4, true);
+        weights.upsert(
+            "token_embd.weight",
+            QuantType::NVFP4,
+            vec![32, 4],
+            encode_test_nvfp4_rows(4, 32, 0x38, 2),
+        );
+        weights.upsert(
+            "token_embd.weight.weight_scale_2",
+            QuantType::F32,
+            vec![1],
+            0.5_f32.to_le_bytes().to_vec(),
+        );
+        weights.upsert(
+            "output.weight",
+            QuantType::MXFP8,
+            vec![32, 4],
+            encode_test_mxfp8_rows(4, 32, 126, 0x24),
+        );
+        weights.upsert(
+            "blk.1.ffn_up.weight",
+            QuantType::NVFP4,
+            vec![32, 32],
+            encode_test_nvfp4_rows(32, 32, 0x38, 3),
+        );
+        weights.upsert(
+            "blk.1.ffn_up.weight_scale_2",
+            QuantType::F32,
+            vec![1],
+            0.25_f32.to_le_bytes().to_vec(),
+        );
+        weights.upsert(
+            "blk.1.ffn_down.weight",
+            QuantType::MXFP8,
+            vec![32, 32],
+            encode_test_mxfp8_rows(32, 32, 125, 0x22),
+        );
+
+        let cache = recipe.build_physical_cache(&weights).unwrap();
+        assert!((cache.token_embd_nvfp4_scale() - 0.5).abs() < 1e-6);
+        let recipe = recipe.with_physical_cache(std::sync::Arc::new(cache));
+        let kv_len = recipe.kv_geometry(8).unwrap().required_f32_len().unwrap();
+
+        let mut kv_pf = vec![0.0_f32; kv_len];
+        let mut logits_pf = [0.0_f32; 4];
+        let mut ctx_pf = ExecutionContext::new(&[0, 1], 8, &mut logits_pf, &mut kv_pf).unwrap();
+        recipe.prefill_step(&mut ctx_pf, &weights).unwrap();
+
+        let mut kv_dc = vec![0.0_f32; kv_len];
+        let mut logits_dc = [0.0_f32; 4];
+        let mut ctx_dc = ExecutionContext::new(&[0], 8, &mut logits_dc, &mut kv_dc).unwrap();
+        recipe.prefill_step(&mut ctx_dc, &weights).unwrap();
+        ctx_dc.prepare_decode(1).unwrap();
+        recipe.decode_step(&mut ctx_dc, &weights).unwrap();
+
+        assert!(logits_pf.iter().any(|&v| v.abs() > 1e-6));
+        for (a, b) in logits_pf.iter().zip(&logits_dc) {
+            assert!(a.is_finite() && b.is_finite());
+            assert!((a - b).abs() < 1e-4, "dory NVFP4/MXFP8 parity: {a} vs {b}");
+        }
+
+        // Non-finite weight_scale_2 fails validate_model / build_physical_cache closed.
+        weights.upsert(
+            "blk.1.ffn_up.weight_scale_2",
+            QuantType::F32,
+            vec![1],
+            f32::INFINITY.to_le_bytes().to_vec(),
+        );
+        assert!(recipe.build_physical_cache(&weights).is_err());
     }
 }

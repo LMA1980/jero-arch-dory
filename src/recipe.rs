@@ -417,6 +417,8 @@ impl DoryRecipe {
                 | QuantType::Q4_K_M
                 | QuantType::Q5_K
                 | QuantType::Q6_K
+                | QuantType::NVFP4
+                | QuantType::MXFP8
         ) || (cfg!(feature = "with-kernels")
             && matches!(
                 quant,
@@ -1387,7 +1389,18 @@ impl DoryRecipe {
         workers: usize,
     ) -> Result<(), K3Error> {
         match weights.tensor("token_embd.weight") {
-            Ok(embd) => extract_token_embedding_into(&embd, token_id, state.cur)?,
+            Ok(embd) => {
+                let global_scale = if embd.quant() == QuantType::NVFP4 {
+                    if let Some(c) = cache {
+                        c.token_embd_nvfp4_scale()
+                    } else {
+                        quant::resolve_nvfp4_global_scale(weights, embd.name())?
+                    }
+                } else {
+                    1.0_f32
+                };
+                extract_token_embedding_into(&embd, token_id, state.cur, global_scale)?;
+            }
             Err(err) => {
                 if weights.tensor_count() == 0 {
                     synthetic_unit_embedding_into(token_id, state.cur);
@@ -1493,9 +1506,24 @@ impl DoryRecipe {
 
         match weights.tensor("token_embd.weight") {
             Ok(embd) => {
+                let global_scale = if embd.quant() == QuantType::NVFP4 {
+                    if let Some(c) = cache {
+                        c.token_embd_nvfp4_scale()
+                    } else {
+                        quant::resolve_nvfp4_global_scale(weights, embd.name())?
+                    }
+                } else {
+                    1.0_f32
+                };
                 for (row_idx, &token_id) in tokens.iter().enumerate() {
                     let row_dst = &mut cur[row_idx * hidden_dim..(row_idx + 1) * hidden_dim];
-                    quant::dequantize_row_to_f32(&embd, token_id as usize, hidden_dim, row_dst)?;
+                    quant::dequantize_row_to_f32_scaled(
+                        &embd,
+                        token_id as usize,
+                        hidden_dim,
+                        row_dst,
+                        global_scale,
+                    )?;
                     l2_normalize_in_place(row_dst, DORY_L2_EPS);
                 }
             }
@@ -2594,7 +2622,6 @@ fn run_dory_attention_cached_with_kv_view(
 }
 
 #[cfg(feature = "with-kernels")]
-#[cfg(feature = "with-kernels")]
 fn project_siblings_m1(
     input: &[f32],
     targets: &mut [(&mut [f32], &DoryCachedWeight)],
@@ -2653,6 +2680,7 @@ fn project_siblings_m1(
     Ok(())
 }
 
+#[cfg(feature = "with-kernels")]
 fn project_cached_m1_row(
     weight: &DoryCachedWeight,
     output: &mut [f32],
@@ -2667,7 +2695,11 @@ fn project_cached_m1_row(
         return weight.project_m1_repacked(output, view, workers);
     }
     let act_bytes = quant::m1_act_scratch_bytes(input.len());
-    let act_raw = scope.alloc_u8(act_bytes)?;
+    let act_raw = if act_bytes > 0 {
+        scope.alloc_u8(act_bytes)?
+    } else {
+        &mut []
+    };
     let act = quant::prepare_m1_activation(input, weight.quant(), act_raw)?;
     weight.project_m1_raw_with_input(output, &act, workers)
 }
@@ -3736,12 +3768,13 @@ fn extract_token_embedding_into(
     embd: &TensorView<'_>,
     token_id: u32,
     out: &mut [f32],
+    nvfp4_global_scale: f32,
 ) -> Result<(), K3Error> {
-    quant::dequantize_row_to_f32(embd, token_id as usize, out.len(), out)
+    quant::dequantize_row_to_f32_scaled(embd, token_id as usize, out.len(), out, nvfp4_global_scale)
 }
 
 /// Projects `input` through a 2D weight tensor (`F32`, `F16`, `BF16`, `Q4_0`, `Q5_0`, `Q8_0`,
-/// `Q4_K_M`, `Q5_K`, `Q6_K`) without silent synthetic fallbacks.
+/// `Q4_K_M`, `Q5_K`, `Q6_K`, `NVFP4`, `MXFP8`) without silent synthetic fallbacks.
 ///
 /// # Errors
 /// Returns [`K3Error`] if `weight` is quantized with an unsupported format or bounds mismatch.
@@ -3882,6 +3915,9 @@ fn validate_vocab_matrix_rows(
             view.quant(),
         ));
     }
+    if view.quant() == QuantType::NVFP4 {
+        let _ = quant::resolve_nvfp4_global_scale(weights, view.name())?;
+    }
     let (rows, _) = quant::resolve_2d_dims(&view, hidden_dim)?;
     Ok(rows)
 }
@@ -3915,6 +3951,9 @@ fn validate_layer_matrix(
             name,
             view.quant(),
         ));
+    }
+    if view.quant() == QuantType::NVFP4 {
+        let _ = quant::resolve_nvfp4_global_scale(weights, view.name())?;
     }
     quant::validate_2d_dims(&view, rows, cols)
 }
@@ -4065,7 +4104,21 @@ fn populate_dory_logits_with_scratch(
 
     let (vocab_rows, _) = quant::resolve_2d_dims(&lm_w, hidden.len())?;
     let proj_len = logits.len().min(vocab_rows);
-    let matrix = quant::RawWeightMatrix::from_tensor_view(&lm_w, vocab_rows, hidden.len())?;
+    let nvfp4_scale = if lm_w.quant() == QuantType::NVFP4 {
+        if let Some(c) = cache {
+            c.lm_head_nvfp4_scale()
+        } else {
+            quant::resolve_nvfp4_global_scale(weights, lm_w.name())?
+        }
+    } else {
+        1.0_f32
+    };
+    let matrix = quant::RawWeightMatrix::from_tensor_view_scaled(
+        &lm_w,
+        vocab_rows,
+        hidden.len(),
+        nvfp4_scale,
+    )?;
     let act = quant::prepare_m1_activation(hidden, lm_w.quant(), act_q8_0)?;
     quant::project_raw_rows_partitioned(&mut logits[..proj_len], matrix, &act, workers)?;
     if proj_len < logits.len() {

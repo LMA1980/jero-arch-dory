@@ -2036,6 +2036,7 @@ struct Dory2LayerCache {
 #[derive(Debug, Clone)]
 struct Dory2ModelCache {
     token_embd_name: String,
+    token_embd_nvfp4_scale: f32,
     output_norm: AlignedF32Vec,
     lm_head: DoryCachedWeight,
     cond_up: LinearWithBias,
@@ -2240,7 +2241,12 @@ fn load_cached_matrix(
             view.quant(),
         ));
     }
-    DoryCachedWeight::from_tensor_view(&view, expected_rows, expected_cols)
+    let global_scale = if view.quant() == QuantType::NVFP4 {
+        quant::resolve_nvfp4_global_scale(weights, view.name())?
+    } else {
+        1.0_f32
+    };
+    DoryCachedWeight::from_tensor_view_with_scale(&view, expected_rows, expected_cols, global_scale)
 }
 
 fn load_1d_cached(
@@ -2404,6 +2410,11 @@ fn build_dory2_cache(
         });
     }
     let token_embd_name = embd_view.name().to_owned();
+    let token_embd_nvfp4_scale = if embd_view.quant() == QuantType::NVFP4 {
+        quant::resolve_nvfp4_global_scale(weights, embd_view.name())?
+    } else {
+        1.0_f32
+    };
     let output_norm = load_1d_cached(
         weights,
         &["output_norm.weight", "model.norm.weight"],
@@ -2418,7 +2429,17 @@ fn build_dory2_cache(
             lm_head_view.quant(),
         ));
     }
-    let lm_head = DoryCachedWeight::from_tensor_view(&lm_head_view, recipe.vocab_size, n_embd)?;
+    let lm_head_nvfp4_scale = if lm_head_view.quant() == QuantType::NVFP4 {
+        quant::resolve_nvfp4_global_scale(weights, lm_head_view.name())?
+    } else {
+        1.0_f32
+    };
+    let lm_head = DoryCachedWeight::from_tensor_view_with_scale(
+        &lm_head_view,
+        recipe.vocab_size,
+        n_embd,
+        lm_head_nvfp4_scale,
+    )?;
 
     let cond_up = load_linear_with_bias(
         weights,
@@ -2816,6 +2837,7 @@ fn build_dory2_cache(
 
     Ok(Dory2ModelCache {
         token_embd_name,
+        token_embd_nvfp4_scale,
         output_norm,
         lm_head,
         cond_up,
@@ -3213,11 +3235,11 @@ fn run_gqa_mixer(
                 let dst_h = &mut out_row[h * head_dim..(h + 1) * head_dim];
                 dst_h.fill(0.0);
                 for (p, &prob_raw) in scores[..=cur_pos].iter().enumerate() {
-                    let prob = prob_raw * inv_sum;
+                    let attn_weight = prob_raw * inv_sum;
                     let v_p =
                         &v_plane[p * kv_dim + h_kv * head_dim..p * kv_dim + (h_kv + 1) * head_dim];
                     for (dst, &vv) in dst_h.iter_mut().zip(v_p) {
-                        *dst += prob * vv;
+                        *dst += attn_weight * vv;
                     }
                 }
             }
@@ -3480,11 +3502,12 @@ impl Dory2Recipe {
         let embd_view = weights.tensor(&cache.token_embd_name)?;
         let mut cur = vec![0.0_f32; m_tok * n_embd];
         for (t, &tok) in tokens.iter().enumerate() {
-            quant::dequantize_row_to_f32(
+            quant::dequantize_row_to_f32_scaled(
                 &embd_view,
                 tok as usize,
                 n_embd,
                 &mut cur[t * n_embd..(t + 1) * n_embd],
+                cache.token_embd_nvfp4_scale,
             )?;
         }
 
@@ -3728,7 +3751,7 @@ fn meta_parse_bool(
 }
 
 #[derive(Debug, Clone)]
-enum JsonValue {
+pub(crate) enum JsonValue {
     Null,
     Bool(bool),
     Number(f64),
@@ -3738,14 +3761,14 @@ enum JsonValue {
 }
 
 impl JsonValue {
-    fn as_str(&self) -> Option<&str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Self::String(s) => Some(s.as_str()),
             _ => None,
         }
     }
 
-    fn as_array(&self) -> Option<&[JsonValue]> {
+    pub(crate) fn as_array(&self) -> Option<&[JsonValue]> {
         match self {
             Self::Array(items) => Some(items.as_slice()),
             _ => None,
@@ -3760,7 +3783,7 @@ fn json_err(msg: impl Into<String>) -> K3Error {
     }
 }
 
-fn json_opt_str<'a>(
+pub(crate) fn json_opt_str<'a>(
     obj: &'a BTreeMap<String, JsonValue>,
     key: &str,
 ) -> Result<Option<&'a str>, K3Error> {
@@ -3771,7 +3794,10 @@ fn json_opt_str<'a>(
     }
 }
 
-fn json_opt_bool(obj: &BTreeMap<String, JsonValue>, key: &str) -> Result<Option<bool>, K3Error> {
+pub(crate) fn json_opt_bool(
+    obj: &BTreeMap<String, JsonValue>,
+    key: &str,
+) -> Result<Option<bool>, K3Error> {
     match obj.get(key) {
         None | Some(JsonValue::Null) => Ok(None),
         Some(JsonValue::Bool(b)) => Ok(Some(*b)),
@@ -3779,7 +3805,10 @@ fn json_opt_bool(obj: &BTreeMap<String, JsonValue>, key: &str) -> Result<Option<
     }
 }
 
-fn json_opt_u32(obj: &BTreeMap<String, JsonValue>, key: &str) -> Result<Option<u32>, K3Error> {
+pub(crate) fn json_opt_u32(
+    obj: &BTreeMap<String, JsonValue>,
+    key: &str,
+) -> Result<Option<u32>, K3Error> {
     match obj.get(key) {
         None | Some(JsonValue::Null) => Ok(None),
         Some(JsonValue::Number(n)) => {
@@ -3799,7 +3828,10 @@ fn json_opt_u32(obj: &BTreeMap<String, JsonValue>, key: &str) -> Result<Option<u
     }
 }
 
-fn json_opt_f32(obj: &BTreeMap<String, JsonValue>, key: &str) -> Result<Option<f32>, K3Error> {
+pub(crate) fn json_opt_f32(
+    obj: &BTreeMap<String, JsonValue>,
+    key: &str,
+) -> Result<Option<f32>, K3Error> {
     match obj.get(key) {
         None | Some(JsonValue::Null) => Ok(None),
         Some(JsonValue::Number(n)) => {
@@ -4041,7 +4073,7 @@ impl<'a> JsonParser<'a> {
     }
 }
 
-fn parse_json_object(input: &str) -> Result<BTreeMap<String, JsonValue>, K3Error> {
+pub(crate) fn parse_json_object(input: &str) -> Result<BTreeMap<String, JsonValue>, K3Error> {
     let mut parser = JsonParser::new(input);
     let val = parser.parse_value()?;
     parser.skip_ws();
@@ -5178,5 +5210,136 @@ mod tests {
             per_loop.gdp_state_f32_len().unwrap(),
             last_loop.gdp_state_f32_len().unwrap()
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies Dory2Recipe NVFP4/MXFP8 prefill/decode parity, global_scale effect, and fail-closed rejection"
+    )]
+    fn test_dory2_nvfp4_mxfp8_streaming_and_non_finite_scale_rejection() {
+        assert!(Dory2Recipe::is_supported_quant(QuantType::NVFP4));
+        assert!(Dory2Recipe::is_supported_quant(QuantType::MXFP8));
+        assert!(!Dory2Recipe::is_supported_quant(QuantType::MXFP4));
+
+        let mut recipe = compact_recipe("M*-", 1, 1, 1, 2);
+        recipe.hidden_dim = 32;
+        recipe.ffn_dim = 32;
+        recipe.num_heads = 2;
+        recipe.num_kv_heads = 1;
+        recipe.head_dim = 16;
+        recipe.loop_cond_hidden_size = 4;
+        recipe.loop_adapter_rank = 4;
+        recipe.ssm_d_inner = 32;
+        recipe.ssm_d_state = 4;
+        recipe.ssm_dt_rank = 8;
+        recipe.ssm_n_group = 2;
+        recipe.ssm_n_householder = 2;
+
+        let make_nvfp4 = |rows: usize, cols: usize, scale: u8| -> Vec<u8> {
+            let mut raw = Vec::with_capacity(rows * (cols / 16) * 9);
+            for r in 0..rows {
+                for b in 0..(cols / 16) {
+                    raw.push(scale);
+                    for i in 0..8 {
+                        let lo = u8::try_from((r + b + i + 1) % 7).expect("fits u8");
+                        let hi = u8::try_from((r * 2 + b + i + 2) % 15).expect("fits u8");
+                        raw.push(lo | (hi << 4));
+                    }
+                }
+            }
+            raw
+        };
+        let make_mxfp8 = |rows: usize, cols: usize| -> Vec<u8> {
+            let mut raw = Vec::with_capacity(rows * (cols / 32) * 33);
+            for r in 0..rows {
+                for b in 0..(cols / 32) {
+                    raw.push(126_u8);
+                    for i in 0..32 {
+                        raw.push(u8::try_from((r * 3 + b + i) % 30).expect("fits u8") | 0x10);
+                    }
+                }
+            }
+            raw
+        };
+
+        let mut w = OwnedDory2Weights::build_for_recipe(&recipe, false, false);
+        w.tensors.insert(
+            "token_embd.weight".to_owned(),
+            (
+                QuantType::NVFP4,
+                vec![32, recipe.vocab_size],
+                make_nvfp4(recipe.vocab_size, 32, 0x38),
+            ),
+        );
+        w.tensors.insert(
+            "token_embd.weight.weight_scale_2".to_owned(),
+            (QuantType::F32, vec![1], 0.5_f32.to_le_bytes().to_vec()),
+        );
+        w.tensors.insert(
+            "output.weight".to_owned(),
+            (
+                QuantType::MXFP8,
+                vec![32, recipe.vocab_size],
+                make_mxfp8(recipe.vocab_size, 32),
+            ),
+        );
+        w.tensors.insert(
+            "blk.2.ffn_up.weight".to_owned(),
+            (QuantType::NVFP4, vec![32, 32], make_nvfp4(32, 32, 0x38)),
+        );
+        w.tensors.insert(
+            "blk.2.ffn_up.weight_scale_2".to_owned(),
+            (QuantType::F32, vec![1], 0.25_f32.to_le_bytes().to_vec()),
+        );
+        w.tensors.insert(
+            "blk.2.ffn_down.weight".to_owned(),
+            (QuantType::MXFP8, vec![32, 32], make_mxfp8(32, 32)),
+        );
+
+        let cache = recipe.build_physical_cache(&w).unwrap();
+        let cached_recipe = recipe.clone().with_physical_cache(cache);
+        let n_ctx = 4;
+        let state_len = cached_recipe.total_state_f32_len(n_ctx).unwrap();
+
+        let mut logits_pf = vec![0.0_f32; cached_recipe.vocab_size];
+        let mut state_pf = vec![0.0_f32; state_len];
+        let mut ctx_pf =
+            ExecutionContext::new(&[1, 2], n_ctx, &mut logits_pf, &mut state_pf).unwrap();
+        cached_recipe.prefill_step(&mut ctx_pf, &w).unwrap();
+
+        let mut logits_dc = vec![0.0_f32; cached_recipe.vocab_size];
+        let mut state_dc = vec![0.0_f32; state_len];
+        let mut ctx_dc = ExecutionContext::new(&[1], n_ctx, &mut logits_dc, &mut state_dc).unwrap();
+        cached_recipe.prefill_step(&mut ctx_dc, &w).unwrap();
+        ctx_dc.prepare_decode(2).unwrap();
+        cached_recipe.decode_step(&mut ctx_dc, &w).unwrap();
+
+        assert!(logits_pf.iter().any(|&v| v.abs() > 1.0e-6));
+        for (a, b) in logits_pf.iter().zip(&logits_dc) {
+            assert!(a.is_finite() && b.is_finite());
+            assert!(
+                (a - b).abs() < 1.0e-4,
+                "dory2 NVFP4/MXFP8 prefill vs decode mismatch: {a} vs {b}"
+            );
+        }
+
+        // Verify global_scale actually influences logits (vs scale 1.0).
+        let mut w_unscaled = w;
+        w_unscaled.tensors.remove("blk.2.ffn_up.weight_scale_2");
+        let cache_u = recipe.build_physical_cache(&w_unscaled).unwrap();
+        let recipe_u = recipe.clone().with_physical_cache(cache_u);
+        let mut logits_u = vec![0.0_f32; recipe_u.vocab_size];
+        let mut state_u = vec![0.0_f32; state_len];
+        let mut ctx_u = ExecutionContext::new(&[1, 2], n_ctx, &mut logits_u, &mut state_u).unwrap();
+        recipe_u.prefill_step(&mut ctx_u, &w_unscaled).unwrap();
+        assert_ne!(logits_pf, logits_u);
+
+        // Non-finite weight_scale_2 fails closed during cache build / validation.
+        w_unscaled.tensors.insert(
+            "blk.2.ffn_up.weight_scale_2".to_owned(),
+            (QuantType::F32, vec![1], f32::NAN.to_le_bytes().to_vec()),
+        );
+        assert!(recipe.build_physical_cache(&w_unscaled).is_err());
     }
 }

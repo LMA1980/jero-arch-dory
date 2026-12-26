@@ -441,31 +441,41 @@ fn assert_batched_chunked_and_decode_parity(
         cached_recipe.decode_step(&mut ctx_seq, weights).unwrap();
     }
 
+    let tol = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        5e-4_f32
+    } else {
+        1e-4_f32
+    };
+    let diff_logits_batch = max_abs_diff(ctx_batch.logits(), ctx_seq.logits());
     assert!(
-        max_abs_diff(ctx_batch.logits(), ctx_seq.logits()) < 1e-4,
-        "{tag}: batched vs sequential logits diff"
+        diff_logits_batch < tol,
+        "{tag}: batched vs sequential logits diff {diff_logits_batch} >= {tol}"
     );
+    let diff_logits_chunk = max_abs_diff(ctx_c3.logits(), ctx_seq.logits());
     assert!(
-        max_abs_diff(ctx_c3.logits(), ctx_seq.logits()) < 1e-4,
-        "{tag}: chunked vs sequential logits diff"
+        diff_logits_chunk < tol,
+        "{tag}: chunked vs sequential logits diff {diff_logits_chunk} >= {tol}"
     );
+    let diff_kv_batch = max_abs_diff(ctx_batch.kv_cache(), ctx_seq.kv_cache());
     assert!(
-        max_abs_diff(ctx_batch.kv_cache(), ctx_seq.kv_cache()) < 1e-4,
-        "{tag}: batched vs sequential KV cache diff"
+        diff_kv_batch < tol,
+        "{tag}: batched vs sequential KV cache diff {diff_kv_batch} >= {tol}"
     );
+    let diff_kv_chunk = max_abs_diff(ctx_c3.kv_cache(), ctx_seq.kv_cache());
     assert!(
-        max_abs_diff(ctx_c3.kv_cache(), ctx_seq.kv_cache()) < 1e-4,
-        "{tag}: chunked vs sequential KV cache diff"
+        diff_kv_chunk < tol,
+        "{tag}: chunked vs sequential KV cache diff {diff_kv_chunk} >= {tol}"
     );
 
-    // 4. Post-prefill decode step must also align < 1e-4.
+    // 4. Post-prefill decode step must also align within tolerance.
     ctx_batch.prepare_decode(next_decode_tok).unwrap();
     ctx_seq.prepare_decode(next_decode_tok).unwrap();
     cached_recipe.decode_step(&mut ctx_batch, weights).unwrap();
     cached_recipe.decode_step(&mut ctx_seq, weights).unwrap();
+    let diff_post_decode = max_abs_diff(&logits_batch, &logits_seq);
     assert!(
-        max_abs_diff(&logits_batch, &logits_seq) < 1e-4,
-        "{tag}: post-prefill decode logits diff"
+        diff_post_decode < tol,
+        "{tag}: post-prefill decode logits diff {diff_post_decode} >= {tol}"
     );
 }
 

@@ -2,9 +2,11 @@
 //!
 //! Dispatches to `jero-kernels-rvv` hardware/scalar kernels when `with-kernels` is enabled, and
 //! executes bit-equivalent portable scalar math across `F32`, `F16`, `BF16`, `Q4_0`, `Q5_0`,
-//! `Q8_0`, `Q4_K_M`, `Q5_K`, and `Q6_K` when built with `--no-default-features`.
+//! `Q8_0`, `Q4_K_M`, `Q5_K`, `Q6_K`, `NVFP4`, and `MXFP8` when built with `--no-default-features`.
 
-use jero_core::{K3Error, QuantType, TensorView};
+use jero_core::{
+    K3Error, ModelWeights, QuantType, TensorView, decode_mxfp8_block, decode_nvfp4_block,
+};
 #[cfg(not(miri))]
 use rayon::prelude::*;
 
@@ -56,6 +58,147 @@ const Q6_K_BLOCK_BYTES: usize = 210;
 const Q5_0_BLOCK_ELEMENTS: usize = 32;
 /// Storage size in bytes of a single `Q5_0` block (`2B f16` scale + `4B qh` + `16B qs`).
 const Q5_0_BLOCK_BYTES: usize = 22;
+/// Number of scalar elements per `NVFP4` micro-block.
+const NVFP4_BLOCK_ELEMENTS: usize = 16;
+/// Storage size in bytes of a single `NVFP4` micro-block (`1B fp8_e4m3` scale + `8B` packed E2M1 nibbles).
+const NVFP4_BLOCK_BYTES: usize = 9;
+/// Number of scalar elements per `MXFP8` micro-block.
+const MXFP8_BLOCK_ELEMENTS: usize = 32;
+/// Storage size in bytes of a single `MXFP8` micro-block (`1B e8m0` scale + `32B` E4M3FN elements).
+const MXFP8_BLOCK_BYTES: usize = 33;
+
+/// Returns `true` when `quant` is an OCP/NVIDIA micro-scaled FP format streamed directly via
+/// `jero_core::{decode_nvfp4_block, decode_mxfp8_block}`.
+#[inline]
+#[must_use]
+pub(crate) const fn is_microfp_quant(quant: QuantType) -> bool {
+    matches!(quant, QuantType::NVFP4 | QuantType::MXFP8)
+}
+
+/// Decodes an IEEE 754 `f16` bit pattern strictly preserving `NaN` and `±inf` for fail-closed
+/// scale validation.
+#[inline]
+fn decode_strict_f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from((bits >> 15) & 0x0001);
+    let exp = u32::from((bits >> 10) & 0x001F);
+    let mant = u32::from(bits & 0x03FF);
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign << 31);
+        }
+        let mut m = mant;
+        let mut e = 127_u32 - 14;
+        while (m & 0x0400) == 0 {
+            m <<= 1;
+            e -= 1;
+        }
+        m &= 0x03FF;
+        return f32::from_bits((sign << 31) | (e << 23) | (m << 13));
+    }
+    if exp == 31 {
+        let f32_mant = mant << 13;
+        return f32::from_bits((sign << 31) | (0xFF_u32 << 23) | f32_mant);
+    }
+    let e = exp + 127 - 15;
+    f32::from_bits((sign << 31) | (e << 23) | (mant << 13))
+}
+
+/// Decodes a single-element `F32`/`F16`/`BF16` scale tensor strictly rejecting non-finite values.
+pub(crate) fn decode_strict_scalar_f32(view: &TensorView<'_>) -> Result<f32, K3Error> {
+    if view.num_elements() != 1 {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: view.name().to_owned(),
+            offset: view.offset(),
+            byte_len: view.byte_len(),
+            buffer_len: view.as_bytes().len(),
+            reason: format!(
+                "NVFP4 global scale tensor '{}' must contain exactly 1 element, got {}",
+                view.name(),
+                view.num_elements()
+            ),
+        });
+    }
+    let raw = view.as_bytes();
+    let val = match view.quant() {
+        QuantType::F32 => {
+            if raw.len() < 4 {
+                return Err(K3Error::TensorBoundsError {
+                    tensor_name: view.name().to_owned(),
+                    offset: view.offset(),
+                    byte_len: 4,
+                    buffer_len: raw.len(),
+                    reason: "truncated F32 NVFP4 global scale tensor".to_owned(),
+                });
+            }
+            f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])
+        }
+        QuantType::F16 => {
+            if raw.len() < 2 {
+                return Err(K3Error::TensorBoundsError {
+                    tensor_name: view.name().to_owned(),
+                    offset: view.offset(),
+                    byte_len: 2,
+                    buffer_len: raw.len(),
+                    reason: "truncated F16 NVFP4 global scale tensor".to_owned(),
+                });
+            }
+            decode_strict_f16_to_f32(u16::from_le_bytes([raw[0], raw[1]]))
+        }
+        QuantType::BF16 => {
+            if raw.len() < 2 {
+                return Err(K3Error::TensorBoundsError {
+                    tensor_name: view.name().to_owned(),
+                    offset: view.offset(),
+                    byte_len: 2,
+                    buffer_len: raw.len(),
+                    reason: "truncated BF16 NVFP4 global scale tensor".to_owned(),
+                });
+            }
+            f32::from_bits(u32::from(u16::from_le_bytes([raw[0], raw[1]])) << 16)
+        }
+        other => {
+            return Err(K3Error::CapabilityMismatch {
+                architecture: "dory".to_owned(),
+                reason: format!(
+                    "NVFP4 global scale tensor '{}' must be F32, F16, or BF16, got {other}",
+                    view.name()
+                ),
+            });
+        }
+    };
+    if !val.is_finite() {
+        return Err(K3Error::CapabilityMismatch {
+            architecture: "dory".to_owned(),
+            reason: format!(
+                "non-finite NVFP4 global scale value in tensor '{}'",
+                view.name()
+            ),
+        });
+    }
+    Ok(val)
+}
+
+/// Resolves optional `NVFP4` global scale (`<tensor>.weight_scale_2`, or `<stem>.weight_scale_2`
+/// when `tensor_name` ends with `.weight`). Defaults to `1.0_f32` when absent and rejects
+/// non-finite or malformed scale tensors fail-closed.
+pub(crate) fn resolve_nvfp4_global_scale(
+    weights: &dyn ModelWeights,
+    tensor_name: &str,
+) -> Result<f32, K3Error> {
+    let exact = format!("{tensor_name}.weight_scale_2");
+    if weights.contains_tensor(&exact) {
+        let view = weights.tensor(&exact)?;
+        return decode_strict_scalar_f32(&view);
+    }
+    if let Some(stem) = tensor_name.strip_suffix(".weight") {
+        let alt = format!("{stem}.weight_scale_2");
+        if weights.contains_tensor(&alt) {
+            let view = weights.tensor(&alt)?;
+            return decode_strict_scalar_f32(&view);
+        }
+    }
+    Ok(1.0_f32)
+}
 
 #[cfg(not(feature = "with-kernels"))]
 #[inline]
@@ -111,6 +254,8 @@ pub(crate) const fn quant_block_geometry(quant: QuantType) -> Option<(usize, usi
         QuantType::Q4_K_M => Some((Q4_K_M_BLOCK_ELEMENTS, Q4_K_M_BLOCK_BYTES)),
         QuantType::Q5_K => Some((Q5_K_BLOCK_ELEMENTS, Q5_K_BLOCK_BYTES)),
         QuantType::Q6_K => Some((Q6_K_BLOCK_ELEMENTS, Q6_K_BLOCK_BYTES)),
+        QuantType::NVFP4 => Some((NVFP4_BLOCK_ELEMENTS, NVFP4_BLOCK_BYTES)),
+        QuantType::MXFP8 => Some((MXFP8_BLOCK_ELEMENTS, MXFP8_BLOCK_BYTES)),
         QuantType::Q2_K
         | QuantType::Q3_K
         | QuantType::Q4_1
@@ -554,12 +699,272 @@ fn decode_unquant_payload(
     Ok(())
 }
 
+fn validate_nvfp4_scale(tensor_name: &str, global_scale: f32) -> Result<(), K3Error> {
+    if !global_scale.is_finite() {
+        return Err(K3Error::CapabilityMismatch {
+            architecture: "dory".to_owned(),
+            reason: format!(
+                "non-finite NVFP4 global_scale ({global_scale}) for tensor '{tensor_name}'"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn ensure_finite_block<const N: usize>(
+    tensor_name: &str,
+    quant_label: &str,
+    vals: &[f32; N],
+) -> Result<(), K3Error> {
+    if vals.iter().any(|v| !v.is_finite()) {
+        return Err(K3Error::CapabilityMismatch {
+            architecture: "dory".to_owned(),
+            reason: format!("non-finite {quant_label} micro-block value in tensor '{tensor_name}'"),
+        });
+    }
+    Ok(())
+}
+
+fn dequantize_nvfp4_row(
+    tensor_name: &str,
+    row_raw: &[u8],
+    out: &mut [f32],
+    global_scale: f32,
+) -> Result<(), K3Error> {
+    validate_nvfp4_scale(tensor_name, global_scale)?;
+    for (blk_idx, out_chunk) in out.chunks_exact_mut(NVFP4_BLOCK_ELEMENTS).enumerate() {
+        let start = blk_idx * NVFP4_BLOCK_BYTES;
+        let block: &[u8; NVFP4_BLOCK_BYTES] = row_raw[start..start + NVFP4_BLOCK_BYTES]
+            .try_into()
+            .map_err(|_| K3Error::TensorBoundsError {
+                tensor_name: tensor_name.to_owned(),
+                offset: start,
+                byte_len: NVFP4_BLOCK_BYTES,
+                buffer_len: row_raw.len(),
+                reason: "NVFP4 block slice length mismatch".to_owned(),
+            })?;
+        let vals = decode_nvfp4_block(block, global_scale);
+        ensure_finite_block(tensor_name, "NVFP4", &vals)?;
+        out_chunk.copy_from_slice(&vals);
+    }
+    Ok(())
+}
+
+fn dequantize_mxfp8_row(tensor_name: &str, row_raw: &[u8], out: &mut [f32]) -> Result<(), K3Error> {
+    for (blk_idx, out_chunk) in out.chunks_exact_mut(MXFP8_BLOCK_ELEMENTS).enumerate() {
+        let start = blk_idx * MXFP8_BLOCK_BYTES;
+        let block: &[u8; MXFP8_BLOCK_BYTES] = row_raw[start..start + MXFP8_BLOCK_BYTES]
+            .try_into()
+            .map_err(|_| K3Error::TensorBoundsError {
+                tensor_name: tensor_name.to_owned(),
+                offset: start,
+                byte_len: MXFP8_BLOCK_BYTES,
+                buffer_len: row_raw.len(),
+                reason: "MXFP8 block slice length mismatch".to_owned(),
+            })?;
+        let vals = decode_mxfp8_block(block);
+        ensure_finite_block(tensor_name, "MXFP8", &vals)?;
+        out_chunk.copy_from_slice(&vals);
+    }
+    Ok(())
+}
+
+fn dot_nvfp4_rows(
+    tensor_name: &str,
+    raw: &[u8],
+    rows: usize,
+    cols: usize,
+    input: &[f32],
+    output: &mut [f32],
+    global_scale: f32,
+) -> Result<(), K3Error> {
+    validate_nvfp4_scale(tensor_name, global_scale)?;
+    if cols == 0 || cols % NVFP4_BLOCK_ELEMENTS != 0 || input.len() != cols {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: tensor_name.to_owned(),
+            offset: 0,
+            byte_len: size_of_val(input),
+            buffer_len: cols,
+            reason: format!(
+                "NVFP4 cols {cols} must be a positive multiple of {NVFP4_BLOCK_ELEMENTS} matching input len {}",
+                input.len()
+            ),
+        });
+    }
+    let blocks_per_row = cols / NVFP4_BLOCK_ELEMENTS;
+    let row_bytes = blocks_per_row * NVFP4_BLOCK_BYTES;
+    let required = rows
+        .checked_mul(row_bytes)
+        .ok_or_else(|| K3Error::TensorBoundsError {
+            tensor_name: tensor_name.to_owned(),
+            offset: 0,
+            byte_len: usize::MAX,
+            buffer_len: raw.len(),
+            reason: "NVFP4 matrix byte length overflow".to_owned(),
+        })?;
+    if raw.len() < required {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: tensor_name.to_owned(),
+            offset: 0,
+            byte_len: required,
+            buffer_len: raw.len(),
+            reason: format!(
+                "NVFP4 payload len {} smaller than required {required}",
+                raw.len()
+            ),
+        });
+    }
+    for (row, out_slot) in output.iter_mut().enumerate().take(rows) {
+        let row_raw = &raw[row * row_bytes..(row + 1) * row_bytes];
+        let mut row_sum = 0.0_f32;
+        for blk_idx in 0..blocks_per_row {
+            let start = blk_idx * NVFP4_BLOCK_BYTES;
+            let block: &[u8; NVFP4_BLOCK_BYTES] = row_raw[start..start + NVFP4_BLOCK_BYTES]
+                .try_into()
+                .map_err(|_| K3Error::TensorBoundsError {
+                    tensor_name: tensor_name.to_owned(),
+                    offset: row * row_bytes + start,
+                    byte_len: NVFP4_BLOCK_BYTES,
+                    buffer_len: raw.len(),
+                    reason: "NVFP4 block slice length mismatch".to_owned(),
+                })?;
+            let vals = decode_nvfp4_block(block, global_scale);
+            ensure_finite_block(tensor_name, "NVFP4", &vals)?;
+            let in_chunk =
+                &input[blk_idx * NVFP4_BLOCK_ELEMENTS..(blk_idx + 1) * NVFP4_BLOCK_ELEMENTS];
+            row_sum += dot_product_f32(&vals, in_chunk);
+        }
+        *out_slot = row_sum;
+    }
+    Ok(())
+}
+
+fn dot_mxfp8_rows(
+    tensor_name: &str,
+    raw: &[u8],
+    rows: usize,
+    cols: usize,
+    input: &[f32],
+    output: &mut [f32],
+) -> Result<(), K3Error> {
+    if cols == 0 || cols % MXFP8_BLOCK_ELEMENTS != 0 || input.len() != cols {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: tensor_name.to_owned(),
+            offset: 0,
+            byte_len: size_of_val(input),
+            buffer_len: cols,
+            reason: format!(
+                "MXFP8 cols {cols} must be a positive multiple of {MXFP8_BLOCK_ELEMENTS} matching input len {}",
+                input.len()
+            ),
+        });
+    }
+    let blocks_per_row = cols / MXFP8_BLOCK_ELEMENTS;
+    let row_bytes = blocks_per_row * MXFP8_BLOCK_BYTES;
+    let required = rows
+        .checked_mul(row_bytes)
+        .ok_or_else(|| K3Error::TensorBoundsError {
+            tensor_name: tensor_name.to_owned(),
+            offset: 0,
+            byte_len: usize::MAX,
+            buffer_len: raw.len(),
+            reason: "MXFP8 matrix byte length overflow".to_owned(),
+        })?;
+    if raw.len() < required {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: tensor_name.to_owned(),
+            offset: 0,
+            byte_len: required,
+            buffer_len: raw.len(),
+            reason: format!(
+                "MXFP8 payload len {} smaller than required {required}",
+                raw.len()
+            ),
+        });
+    }
+    for (row, out_slot) in output.iter_mut().enumerate().take(rows) {
+        let row_raw = &raw[row * row_bytes..(row + 1) * row_bytes];
+        let mut row_sum = 0.0_f32;
+        for blk_idx in 0..blocks_per_row {
+            let start = blk_idx * MXFP8_BLOCK_BYTES;
+            let block: &[u8; MXFP8_BLOCK_BYTES] = row_raw[start..start + MXFP8_BLOCK_BYTES]
+                .try_into()
+                .map_err(|_| K3Error::TensorBoundsError {
+                    tensor_name: tensor_name.to_owned(),
+                    offset: row * row_bytes + start,
+                    byte_len: MXFP8_BLOCK_BYTES,
+                    buffer_len: raw.len(),
+                    reason: "MXFP8 block slice length mismatch".to_owned(),
+                })?;
+            let vals = decode_mxfp8_block(block);
+            ensure_finite_block(tensor_name, "MXFP8", &vals)?;
+            let in_chunk =
+                &input[blk_idx * MXFP8_BLOCK_ELEMENTS..(blk_idx + 1) * MXFP8_BLOCK_ELEMENTS];
+            row_sum += dot_product_f32(&vals, in_chunk);
+        }
+        *out_slot = row_sum;
+    }
+    Ok(())
+}
+
 /// Decodes a single row (`cols` elements) from `tensor` (`token_embd.weight` or weight matrix)
-/// across all admitted formats (`F32`, `F16`, `BF16`, `Q4_0`, `Q5_0`, `Q8_0`, `Q4_K_M`, `Q5_K`, `Q6_K`).
+/// across all admitted formats (`F32`, `F16`, `BF16`, `Q4_0`, `Q5_0`, `Q8_0`, `Q4_K_M`, `Q5_K`,
+/// `Q6_K`, `NVFP4`, `MXFP8`), applying `nvfp4_global_scale` when `tensor.quant() == QuantType::NVFP4`.
 ///
 /// # Errors
 /// Returns [`K3Error::TensorBoundsError`] on out-of-range row/shape mismatch or
-/// [`K3Error::CapabilityMismatch`] on unsupported quantization types.
+/// [`K3Error::CapabilityMismatch`] on unsupported quantization types or non-finite micro-block scales.
+pub(crate) fn dequantize_row_to_f32_scaled(
+    tensor: &TensorView<'_>,
+    row: usize,
+    cols: usize,
+    out: &mut [f32],
+    nvfp4_global_scale: f32,
+) -> Result<(), K3Error> {
+    if out.len() != cols {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: tensor.name().to_owned(),
+            offset: tensor.offset(),
+            byte_len: tensor.byte_len(),
+            buffer_len: tensor.as_bytes().len(),
+            reason: format!("output row len {} != cols {cols}", out.len()),
+        });
+    }
+
+    let (num_rows, _) = resolve_2d_dims(tensor, cols)?;
+    if row >= num_rows {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: tensor.name().to_owned(),
+            offset: row,
+            byte_len: cols,
+            buffer_len: num_rows,
+            reason: format!("row index {row} out of bounds for {num_rows} rows"),
+        });
+    }
+
+    if is_microfp_quant(tensor.quant()) {
+        let row_bytes = quant_row_bytes(tensor, cols)?;
+        let start = row * row_bytes;
+        let row_raw = &tensor.as_bytes()[start..start + row_bytes];
+        return match tensor.quant() {
+            QuantType::NVFP4 => {
+                dequantize_nvfp4_row(tensor.name(), row_raw, out, nvfp4_global_scale)
+            }
+            QuantType::MXFP8 => dequantize_mxfp8_row(tensor.name(), row_raw, out),
+            _ => unreachable!("is_microfp_quant covers only NVFP4 and MXFP8"),
+        };
+    }
+
+    dequantize_row_to_f32(tensor, row, cols, out)
+}
+
+/// Decodes a single row (`cols` elements) from `tensor` (`token_embd.weight` or weight matrix)
+/// across all admitted formats (`F32`, `F16`, `BF16`, `Q4_0`, `Q5_0`, `Q8_0`, `Q4_K_M`, `Q5_K`,
+/// `Q6_K`, `NVFP4`, `MXFP8`).
+///
+/// # Errors
+/// Returns [`K3Error::TensorBoundsError`] on out-of-range row/shape mismatch or
+/// [`K3Error::CapabilityMismatch`] on unsupported quantization types or non-finite micro-block scales.
 pub(crate) fn dequantize_row_to_f32(
     tensor: &TensorView<'_>,
     row: usize,
@@ -588,7 +993,10 @@ pub(crate) fn dequantize_row_to_f32(
     }
 
     #[cfg(feature = "with-kernels")]
-    if !matches!(tensor.quant(), QuantType::Q5_0 | QuantType::F32) {
+    if !matches!(
+        tensor.quant(),
+        QuantType::Q5_0 | QuantType::F32 | QuantType::NVFP4 | QuantType::MXFP8
+    ) {
         return dequantize_token_row(tensor, row, out);
     }
 
@@ -600,6 +1008,8 @@ pub(crate) fn dequantize_row_to_f32(
         QuantType::F32 | QuantType::F16 | QuantType::BF16 => {
             decode_unquant_payload(tensor, row_raw, out)
         }
+        QuantType::NVFP4 => dequantize_nvfp4_row(tensor.name(), row_raw, out, 1.0_f32),
+        QuantType::MXFP8 => dequantize_mxfp8_row(tensor.name(), row_raw, out),
         QuantType::Q5_0 => dequant_block_row_payload::<Q5_0_BLOCK_ELEMENTS, Q5_0_BLOCK_BYTES>(
             tensor.name(),
             row_raw,
@@ -700,6 +1110,40 @@ fn project_matvec_full(
 }
 
 #[cfg(feature = "with-kernels")]
+fn dot_microfp_view(
+    output: &mut [f32],
+    weights: &TensorView<'_>,
+    rows: usize,
+    cols: usize,
+    input: &[f32],
+) -> Result<(), K3Error> {
+    match weights.quant() {
+        QuantType::NVFP4 => dot_nvfp4_rows(
+            weights.name(),
+            weights.as_bytes(),
+            rows,
+            cols,
+            input,
+            output,
+            1.0_f32,
+        ),
+        QuantType::MXFP8 => dot_mxfp8_rows(
+            weights.name(),
+            weights.as_bytes(),
+            rows,
+            cols,
+            input,
+            output,
+        ),
+        other => Err(K3Error::unsupported_tensor_quant(
+            "dory",
+            weights.name(),
+            other,
+        )),
+    }
+}
+
+#[cfg(feature = "with-kernels")]
 fn project_matvec_kernels(
     output: &mut [f32],
     weights: &TensorView<'_>,
@@ -707,6 +1151,9 @@ fn project_matvec_kernels(
     cols: usize,
     input: &[f32],
 ) -> Result<(), K3Error> {
+    if is_microfp_quant(weights.quant()) {
+        return dot_microfp_view(output, weights, rows, cols, input);
+    }
     #[cfg(not(miri))]
     {
         let _ = (rows, cols);
@@ -860,6 +1307,23 @@ fn project_matvec_scalar(
             output,
             dequantize_q6_k_block,
         ),
+        QuantType::NVFP4 => dot_nvfp4_rows(
+            weights.name(),
+            weights.as_bytes(),
+            rows,
+            cols,
+            input,
+            output,
+            1.0_f32,
+        ),
+        QuantType::MXFP8 => dot_mxfp8_rows(
+            weights.name(),
+            weights.as_bytes(),
+            rows,
+            cols,
+            input,
+            output,
+        ),
         other => Err(K3Error::unsupported_tensor_quant(
             "dory",
             weights.name(),
@@ -897,14 +1361,19 @@ pub(crate) struct RawWeightMatrix<'a> {
     pub total_rows: usize,
     pub cols: usize,
     pub raw: &'a [u8],
+    pub nvfp4_global_scale: f32,
 }
 
 impl<'a> RawWeightMatrix<'a> {
-    pub(crate) fn from_tensor_view(
+    pub(crate) fn from_tensor_view_scaled(
         view: &'a TensorView<'a>,
         expected_rows: usize,
         expected_cols: usize,
+        nvfp4_global_scale: f32,
     ) -> Result<Self, K3Error> {
+        if view.quant() == QuantType::NVFP4 {
+            validate_nvfp4_scale(view.name(), nvfp4_global_scale)?;
+        }
         validate_2d_dims(view, expected_rows, expected_cols)?;
         let row_bytes = quant_row_bytes(view, expected_cols)?;
         let req_bytes =
@@ -936,6 +1405,7 @@ impl<'a> RawWeightMatrix<'a> {
             total_rows: expected_rows,
             cols: expected_cols,
             raw,
+            nvfp4_global_scale,
         })
     }
 }
@@ -1014,11 +1484,14 @@ pub(crate) const fn m1_act_scratch_bytes(max_cols: usize) -> usize {
 /// steady-state `decode_step` performs zero heap allocations for `F16` LM heads.
 pub(crate) fn warmup_f16_lut() {
     #[cfg(feature = "with-kernels")]
-    if let Ok(view) =
-        TensorView::from_bytes("f16_lut_warmup", QuantType::F16, &[1, 1], 0, &[0_u8, 0_u8])
     {
-        let mut out = [0.0_f32; 1];
-        let _ = vec_dot_f16(&mut out, &view, &[0.0_f32; 1]);
+        let _ = std::hint::black_box(jero_kernels_rvv::f16_to_f32_finite_fast(0));
+        if let Ok(view) =
+            TensorView::from_bytes("f16_lut_warmup", QuantType::F16, &[1, 1], 0, &[0_u8, 0_u8])
+        {
+            let mut out = [0.0_f32; 1];
+            let _ = vec_dot_f16(&mut out, &view, &[0.0_f32; 1]);
+        }
     }
 }
 
@@ -1300,7 +1773,7 @@ pub(crate) fn project_raw_rows_partitioned(
     #[cfg(all(feature = "with-kernels", not(miri)))]
     if !matches!(
         matrix.quant,
-        QuantType::F32 | QuantType::F16 | QuantType::BF16
+        QuantType::F32 | QuantType::F16 | QuantType::BF16 | QuantType::NVFP4 | QuantType::MXFP8
     ) {
         let dims = [matrix.cols, out_rows];
         let full_view = TensorView::from_bytes(
@@ -1322,6 +1795,7 @@ pub(crate) fn project_raw_rows_partitioned(
             matrix.cols,
             &matrix.raw[..used_bytes],
             act,
+            matrix.nvfp4_global_scale,
         );
     }
 
@@ -1339,6 +1813,7 @@ pub(crate) fn project_raw_rows_partitioned(
                     matrix.cols,
                     &matrix.raw[byte_start..byte_end],
                     act,
+                    matrix.nvfp4_global_scale,
                 )
             },
         );
@@ -1355,6 +1830,7 @@ pub(crate) fn project_raw_rows_partitioned(
             matrix.cols,
             &matrix.raw[byte_start..byte_end],
             act,
+            matrix.nvfp4_global_scale,
         )?;
     }
     Ok(())
@@ -1475,6 +1951,7 @@ fn project_raw_row_slice(
     cols: usize,
     chunk_raw: &[u8],
     act: &M1Activation<'_>,
+    nvfp4_global_scale: f32,
 ) -> Result<(), K3Error> {
     if quant == QuantType::F32 {
         return project_f32_raw_rows(
@@ -1484,6 +1961,27 @@ fn project_raw_row_slice(
             output.len(),
             cols,
             act.input,
+        );
+    }
+    if quant == QuantType::NVFP4 {
+        return dot_nvfp4_rows(
+            tensor_name,
+            chunk_raw,
+            output.len(),
+            cols,
+            act.input,
+            output,
+            nvfp4_global_scale,
+        );
+    }
+    if quant == QuantType::MXFP8 {
+        return dot_mxfp8_rows(
+            tensor_name,
+            chunk_raw,
+            output.len(),
+            cols,
+            act.input,
+            output,
         );
     }
 
