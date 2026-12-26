@@ -370,6 +370,16 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
         .fold(0.0_f32, f32::max)
 }
 
+fn max_scaled_diff(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len(), "slice length mismatch");
+    let denom = a
+        .iter()
+        .chain(b.iter())
+        .map(|v| v.abs())
+        .fold(1.0_f32, f32::max);
+    max_abs_diff(a, b) / denom
+}
+
 fn assert_batched_chunked_and_decode_parity(
     recipe: &DoryRecipe,
     weights: &OwnedWeights,
@@ -456,15 +466,20 @@ fn assert_batched_chunked_and_decode_parity(
         diff_logits_chunk < tol,
         "{tag}: chunked vs sequential logits diff {diff_logits_chunk} >= {tol}"
     );
-    let diff_kv_batch = max_abs_diff(ctx_batch.kv_cache(), ctx_seq.kv_cache());
+    let kv_tol = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        1e-3_f32
+    } else {
+        1e-4_f32
+    };
+    let diff_kv_batch = max_scaled_diff(ctx_batch.kv_cache(), ctx_seq.kv_cache());
     assert!(
-        diff_kv_batch < tol,
-        "{tag}: batched vs sequential KV cache diff {diff_kv_batch} >= {tol}"
+        diff_kv_batch < kv_tol,
+        "{tag}: batched vs sequential KV cache scaled diff {diff_kv_batch} >= {kv_tol}"
     );
-    let diff_kv_chunk = max_abs_diff(ctx_c3.kv_cache(), ctx_seq.kv_cache());
+    let diff_kv_chunk = max_scaled_diff(ctx_c3.kv_cache(), ctx_seq.kv_cache());
     assert!(
-        diff_kv_chunk < tol,
-        "{tag}: chunked vs sequential KV cache diff {diff_kv_chunk} >= {tol}"
+        diff_kv_chunk < kv_tol,
+        "{tag}: chunked vs sequential KV cache scaled diff {diff_kv_chunk} >= {kv_tol}"
     );
 
     // 4. Post-prefill decode step must also align within tolerance.

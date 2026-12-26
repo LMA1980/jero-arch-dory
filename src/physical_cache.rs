@@ -17,10 +17,12 @@ use std::sync::{OnceLock, RwLock};
 #[cfg(feature = "with-kernels")]
 use jero_core::ScratchWorkspace;
 use jero_core::{GgufArray, GgufFile, K3Error, ModelWeights, QuantType, StopCriteria, TensorView};
+#[cfg(all(feature = "with-kernels", not(miri)))]
+use jero_kernels_rvv::matmul_prequant_q8_parallel;
 #[cfg(feature = "with-kernels")]
 use jero_kernels_rvv::{
     PreQuantizedInput, QuantizedActQ8, QuantizedActQ8View, RepackedWeight, gemm_repacked_f32,
-    gemm_repacked_rows, matmul_prequant_q8_parallel, precompute_rope_inv_freq,
+    gemm_repacked_rows, precompute_rope_inv_freq,
 };
 #[cfg(not(miri))]
 use rayon::prelude::*;
@@ -563,11 +565,16 @@ impl DoryCachedWeight {
             (None, byte_len, blocks)
         } else {
             (
-                Some(RepackedWeight::from_tensor(
-                    view,
-                    expected_rows,
-                    expected_cols,
-                )?),
+                Some(if cfg!(target_arch = "aarch64") {
+                    RepackedWeight::from_tensor_with_half_limit(
+                        view,
+                        expected_rows,
+                        expected_cols,
+                        0,
+                    )?
+                } else {
+                    RepackedWeight::from_tensor(view, expected_rows, expected_cols)?
+                }),
                 0_usize,
                 Vec::new(),
             )
@@ -699,6 +706,59 @@ impl DoryCachedWeight {
             raw: payload,
             nvfp4_global_scale: self.nvfp4_global_scale,
         }
+    }
+
+    /// Concatenates compatible raw streaming matrices row-wise into one `128-byte`-aligned buffer
+    /// so sibling projections (`Q/K/V/gate` or `gate/up`) share a single GEMV/GEMM dispatch.
+    #[cfg(feature = "with-kernels")]
+    #[must_use]
+    pub(crate) fn try_concat_raw_streaming(name: &str, parts: &[&Self]) -> Option<Self> {
+        let first = *parts.first()?;
+        if !first.is_raw_iq()
+            || quant::is_microfp_quant(first.quant)
+            || first.quant == QuantType::I2_S
+            || first.cols == 0
+        {
+            return None;
+        }
+        let mut total_rows = 0_usize;
+        let mut total_bytes = 0_usize;
+        for part in parts {
+            if !part.is_raw_iq()
+                || part.quant != first.quant
+                || part.cols != first.cols
+                || part.nvfp4_global_scale.to_bits() != first.nvfp4_global_scale.to_bits()
+                || part.byte_len == 0
+            {
+                return None;
+            }
+            total_rows = total_rows.checked_add(part.rows)?;
+            total_bytes = total_bytes.checked_add(part.byte_len)?;
+        }
+        let mut blocks = vec![RawAligned128::default(); total_bytes.div_ceil(128).max(1)];
+        // SAFETY: `RawAligned128` has no padding and `total_bytes <= blocks.len() * 128`.
+        let dst = unsafe {
+            core::slice::from_raw_parts_mut(blocks.as_mut_ptr().cast::<u8>(), total_bytes)
+        };
+        let mut off = 0_usize;
+        for part in parts {
+            // SAFETY: Each `part.blocks` holds `part.byte_len` initialized bytes without padding.
+            let src = unsafe {
+                core::slice::from_raw_parts(part.blocks.as_ptr().cast::<u8>(), part.byte_len)
+            };
+            dst[off..off + part.byte_len].copy_from_slice(src);
+            off += part.byte_len;
+        }
+        Some(Self {
+            inner: None,
+            tensor_name: name.to_owned(),
+            quant: first.quant,
+            rows: total_rows,
+            cols: first.cols,
+            byte_len: total_bytes,
+            nvfp4_global_scale: first.nvfp4_global_scale,
+            blocks,
+        })
     }
 
     /// Evaluates single-token `M = 1` row-partitioned GEMV over repacked weights and an
@@ -975,7 +1035,7 @@ impl DoryCachedWeight {
         }
         #[cfg(miri)]
         {
-            let _ = prequant;
+            let _ = (&view, prequant);
             let workers = quant::effective_worker_count(None);
             let act_bytes = quant::m1_act_scratch_bytes(self.cols);
             let mut ws = ScratchWorkspace::new(act_bytes.max(128))?;
@@ -1095,6 +1155,17 @@ impl DoryCachedWeight {
         }
     }
 
+    #[cfg(feature = "with-kernels")]
+    pub(crate) fn project_batch_raw_slice(
+        &self,
+        output: &mut [f32],
+        raw_act: &[f32],
+        m: usize,
+        prequant: &mut PreQuantizedInput,
+    ) -> Result<(), K3Error> {
+        self.project_batch_raw_iq(output, raw_act, m, prequant)
+    }
+
     /// Evaluates batched multi-token GEMM (`[M, cols] x [rows, cols]^T -> [M, rows]`) from a
     /// prepared [`DoryBatchAct`] scratch buffer, reusing activation quantization across sibling
     /// projections (`Wq`/`Wk`/`Wv`/`Wgate` and `Wup`/`Wgate`).
@@ -1163,6 +1234,22 @@ impl DoryBatchAct {
     ///
     /// Returns [`K3Error::TensorBoundsError`] if `m == 0`, `k == 0`, or `act.len() != m * k`.
     pub fn prepare_into(&mut self, act: &[f32], m: usize, k: usize) -> Result<(), K3Error> {
+        self.prepare_into_with_quant(act, m, k, true)
+    }
+
+    /// Prepares `[m, k]` row-major `f32` activations into `self`, skipping `QuantizedActQ8`
+    /// `8x16` tile packing when `quantize_tiles` is `false` (all consuming weights stream raw).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`K3Error::TensorBoundsError`] if `m == 0`, `k == 0`, or `act.len() != m * k`.
+    pub fn prepare_into_with_quant(
+        &mut self,
+        act: &[f32],
+        m: usize,
+        k: usize,
+        quantize_tiles: bool,
+    ) -> Result<(), K3Error> {
         let expected = m.checked_mul(k).ok_or_else(|| K3Error::TensorBoundsError {
             tensor_name: "DoryBatchAct".to_owned(),
             offset: 0,
@@ -1186,10 +1273,13 @@ impl DoryBatchAct {
         {
             self.raw_f32.clear();
             self.raw_f32.extend_from_slice(act);
-            self.inner.quantize_into(act, m, k)?;
+            if quantize_tiles {
+                self.inner.quantize_into(act, m, k)?;
+            }
         }
         #[cfg(not(feature = "with-kernels"))]
         {
+            let _ = quantize_tiles;
             self.raw.clear();
             self.raw.extend_from_slice(act);
         }
@@ -1236,6 +1326,12 @@ pub enum DoryPhysicalSubLayer {
         wv: DoryCachedWeight,
         /// Repacked sigmoid gate linear projection (`blk.{p}.attn_gate.weight`, `[q_dim, hidden_dim]`).
         wgate: DoryCachedWeight,
+        /// Optional row-concatenated raw streaming `[wq; wk; wv; wgate]` matrix for single-dispatch projection.
+        #[cfg(feature = "with-kernels")]
+        fused_qkvg: Option<DoryCachedWeight>,
+        /// Optional row-concatenated raw streaming `[wq; wk; wgate]` matrix when `wv` uses a distinct quant (`Q6_K`).
+        #[cfg(feature = "with-kernels")]
+        fused_qkg: Option<DoryCachedWeight>,
         /// Repacked attention output projection (`blk.{p}.attn_output.weight`, `[hidden_dim, q_dim]`).
         wo: DoryCachedWeight,
         /// Pre-decoded `128-byte`-aligned QK scale vector (`blk.{p}.attn_qk_scale.weight`).
@@ -1255,6 +1351,9 @@ pub enum DoryPhysicalSubLayer {
         wup: DoryCachedWeight,
         /// Repacked gate projection (`blk.{p}.ffn_gate.weight`, `[ffn_dim, hidden_dim]`).
         wgate: DoryCachedWeight,
+        /// Optional row-concatenated raw streaming `[wgate; wup]` matrix for single-dispatch projection.
+        #[cfg(feature = "with-kernels")]
+        fused_gate_up: Option<DoryCachedWeight>,
         /// Repacked down projection (`blk.{p}.ffn_down.weight`, `[hidden_dim, ffn_dim]`).
         wdown: DoryCachedWeight,
         /// Pre-decoded `128-byte`-aligned up scale vector (`blk.{p}.ffn_up_scale.weight`).
@@ -1361,6 +1460,21 @@ impl DoryPhysicalSubLayer {
             recipe.init_std / recipe.gate_init.max(1e-6).sqrt(),
         )?;
 
+        #[cfg(feature = "with-kernels")]
+        let fused_qkvg = DoryCachedWeight::try_concat_raw_streaming(
+            &format!("blk.{physical_idx}.attn_qkvg.fused"),
+            &[&wq, &wk, &wv, &wgate],
+        );
+        #[cfg(feature = "with-kernels")]
+        let fused_no_v = if fused_qkvg.is_none() {
+            DoryCachedWeight::try_concat_raw_streaming(
+                &format!("blk.{physical_idx}.attn_qkg.fused"),
+                &[&wq, &wk, &wgate],
+            )
+        } else {
+            None
+        };
+
         Ok(Self::Attention {
             physical_idx,
             kind,
@@ -1368,6 +1482,10 @@ impl DoryPhysicalSubLayer {
             wk,
             wv,
             wgate,
+            #[cfg(feature = "with-kernels")]
+            fused_qkvg,
+            #[cfg(feature = "with-kernels")]
+            fused_qkg: fused_no_v,
             wo,
             sqk,
             attn_alpha,
@@ -1433,10 +1551,18 @@ impl DoryPhysicalSubLayer {
             1.0_f32 / sqrt_embd,
         )?;
 
+        #[cfg(feature = "with-kernels")]
+        let fused_gate_up = DoryCachedWeight::try_concat_raw_streaming(
+            &format!("blk.{physical_idx}.ffn_gate_up.fused"),
+            &[&wgate, &wup],
+        );
+
         Ok(Self::Mlp {
             physical_idx,
             wup,
             wgate,
+            #[cfg(feature = "with-kernels")]
+            fused_gate_up,
             wdown,
             suv,
             mlp_alpha,
@@ -1768,6 +1894,15 @@ impl DoryPhysicalCache {
                     .to_owned(),
             });
         }
+        #[cfg(all(
+            feature = "with-kernels",
+            target_os = "macos",
+            target_arch = "aarch64",
+            not(miri)
+        ))]
+        let _ = rayon::broadcast(|_| {
+            let _ = jero_kernels_rvv::try_parallel_for_m5(2, |_| {});
+        });
 
         let n_physical = recipe.physical_layer_count();
         #[cfg(not(miri))]

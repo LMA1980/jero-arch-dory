@@ -1533,15 +1533,14 @@ fn bytes_to_q8_k_blocks_mut(bytes: &mut [u8], blocks: usize) -> Result<&mut [Blo
             reason: "q8_k scratch pointer is not 4-byte aligned".to_owned(),
         });
     }
-    slice.fill(0);
     #[expect(
         clippy::cast_ptr_alignment,
         reason = "verified align_offset(align_of::<BlockQ8K>()) == 0 above"
     )]
     let ptr = slice.as_mut_ptr().cast::<BlockQ8K>();
     // SAFETY: `slice` is exclusively borrowed, `BlockQ8K`-aligned (`align_offset == 0` verified above),
-    // zero-initialized (`#[repr(C)] BlockQ8K` is plain scalar bytes/ints with zero invalid bit patterns),
-    // and spans `blocks * size_of::<BlockQ8K>()` bytes; `slice` is not accessed again.
+    // and spans `blocks * size_of::<BlockQ8K>()` initialized bytes (callers overwrite every block via
+    // `quantize_row_q8_k` before reading); `slice` is not accessed again.
     Ok(unsafe { core::slice::from_raw_parts_mut(ptr, blocks) })
 }
 
@@ -1583,7 +1582,6 @@ fn bytes_to_q8_0_blocks_mut(bytes: &mut [u8], blocks: usize) -> Result<&mut [Blo
             reason: "q8_0 scratch pointer is not 4-byte aligned".to_owned(),
         });
     }
-    slice.fill(0);
     #[expect(
         clippy::cast_ptr_alignment,
         reason = "verified align_offset(align_of::<BlockQ8_0>()) == 0 above"
@@ -1773,7 +1771,7 @@ pub(crate) fn project_raw_rows_partitioned(
     #[cfg(all(feature = "with-kernels", not(miri)))]
     if !matches!(
         matrix.quant,
-        QuantType::F32 | QuantType::F16 | QuantType::BF16 | QuantType::NVFP4 | QuantType::MXFP8
+        QuantType::F32 | QuantType::NVFP4 | QuantType::MXFP8
     ) {
         let dims = [matrix.cols, out_rows];
         let full_view = TensorView::from_bytes(
@@ -1783,7 +1781,11 @@ pub(crate) fn project_raw_rows_partitioned(
             0,
             &matrix.raw[..used_bytes],
         )?;
-        return dispatch_full_quant_gemv(output, &full_view, act);
+        return match matrix.quant {
+            QuantType::F16 => vec_dot_f16(output, &full_view, act.input),
+            QuantType::BF16 => vec_dot_bf16(output, &full_view, act.input),
+            _ => dispatch_full_quant_gemv(output, &full_view, act),
+        };
     }
 
     let chunk_rows = aligned_partition_rows(out_rows, workers);
