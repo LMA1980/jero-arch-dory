@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::sync::{Arc, Mutex, PoisonError};
 
 #[cfg(not(miri))]
+#[cfg(all(not(miri), not(all(target_os = "macos", target_arch = "aarch64"))))]
 use rayon::prelude::*;
 
 use jero_core::{
@@ -1492,6 +1493,10 @@ impl DoryRecipe {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "coordinates batched Dory prefill across physical sublayers and KV cache"
+    )]
     fn execute_dory_batched_prefill_with_cache(
         &self,
         tokens: &[u32],
@@ -1545,6 +1550,33 @@ impl DoryRecipe {
         };
 
         let mut scratch = DoryPrefillScratch::new(m, hidden_dim);
+        let head_dim = (self.head_dim as usize).max(2);
+        let half_hd = (head_dim / 2).max(1);
+        scratch.cos_full.resize(m * half_hd, 0.0_f32);
+        scratch.sin_full.resize(m * half_hd, 0.0_f32);
+        scratch.cos_swa.resize(m * half_hd, 0.0_f32);
+        scratch.sin_swa.resize(m * half_hd, 0.0_f32);
+        for t in 0..m {
+            let off = t * half_hd;
+            init_rope_cos_sin_from_inv_freq(
+                self,
+                start_pos + t,
+                head_dim,
+                Some(physical_cache.rope_inv_freq_full()),
+                &mut scratch.cos_full[off..off + half_hd],
+                &mut scratch.sin_full[off..off + half_hd],
+                self.rope_theta_full,
+            )?;
+            init_rope_cos_sin_from_inv_freq(
+                self,
+                start_pos + t,
+                head_dim,
+                Some(physical_cache.rope_inv_freq_swa()),
+                &mut scratch.cos_swa[off..off + half_hd],
+                &mut scratch.sin_swa[off..off + half_hd],
+                self.rope_theta_swa,
+            )?;
+        }
         let mut virtual_idx = 0_u32;
 
         // 1. Input Block (0 .. n_input_layers) across all M tokens
@@ -1963,6 +1995,7 @@ fn dory_decode_scratch_layout(
             scratch_act_view_bytes(q_dim)?,
             align_scratch_slot_bytes(quant::m1_act_scratch_bytes(hidden_dim))?,
             align_scratch_slot_bytes(quant::m1_act_scratch_bytes(q_dim))?,
+            scratch_f32_bytes(2 * q_dim + 2 * kv_dim)?,
         ],
         "attention decode scratch byte overflow",
     )?;
@@ -1977,6 +2010,7 @@ fn dory_decode_scratch_layout(
             scratch_act_view_bytes(ffn_dim)?,
             align_scratch_slot_bytes(quant::m1_act_scratch_bytes(hidden_dim))?,
             align_scratch_slot_bytes(quant::m1_act_scratch_bytes(ffn_dim))?,
+            scratch_f32_bytes(2 * ffn_dim)?,
         ],
         "mlp decode scratch byte overflow",
     )?;
@@ -2149,6 +2183,10 @@ struct DoryPrefillScratch {
     mlp_gate: Vec<f32>,
     mlp_up: Vec<f32>,
     hidden_ffn: Vec<f32>,
+    cos_full: Vec<f32>,
+    sin_full: Vec<f32>,
+    cos_swa: Vec<f32>,
+    sin_swa: Vec<f32>,
 }
 
 impl DoryPrefillScratch {
@@ -2168,6 +2206,10 @@ impl DoryPrefillScratch {
             mlp_gate: Vec::new(),
             mlp_up: Vec::new(),
             hidden_ffn: Vec::new(),
+            cos_full: Vec::new(),
+            sin_full: Vec::new(),
+            cos_swa: Vec::new(),
+            sin_swa: Vec::new(),
         }
     }
 
@@ -2214,12 +2256,31 @@ fn l2_normalize_rows_in_place(matrix: &mut [f32], row_width: usize, eps: f32) {
     if row_width == 0 {
         return;
     }
-    #[cfg(not(miri))]
+    #[cfg(all(not(miri), not(all(target_os = "macos", target_arch = "aarch64"))))]
     if matrix.len() >= row_width.saturating_mul(8) && rayon::current_num_threads() > 1 {
         matrix
             .par_chunks_exact_mut(row_width)
             .for_each(|row| l2_normalize_in_place(row, eps));
         return;
+    }
+    #[cfg(all(
+        feature = "with-kernels",
+        target_os = "macos",
+        target_arch = "aarch64",
+        not(miri)
+    ))]
+    if matrix.len() >= 32_768 && matrix.len() >= row_width.saturating_mul(8) {
+        let m = matrix.len() / row_width;
+        let ptr = matrix.as_mut_ptr() as usize;
+        if jero_kernels_rvv::try_parallel_for_m5(m, |r| {
+            // SAFETY: Each `r` owns a disjoint `[r * row_width..(r + 1) * row_width]` slice.
+            let row = unsafe {
+                core::slice::from_raw_parts_mut((ptr as *mut f32).add(r * row_width), row_width)
+            };
+            l2_normalize_in_place(row, eps);
+        }) {
+            return;
+        }
     }
     for row in matrix.chunks_exact_mut(row_width) {
         l2_normalize_in_place(row, eps);
@@ -2481,14 +2542,60 @@ fn apply_ngpt_residual_update_batch(
             ),
         });
     }
+    let run_row =
+        |cur_row: &mut [f32], sub_row: &[f32], scratch: &mut [f32]| -> Result<(), K3Error> {
+            apply_ngpt_residual_update_with_scratch_scaled(
+                cur_row,
+                sub_row,
+                alpha,
+                alpha_scale,
+                scratch,
+            )
+        };
+    #[cfg(all(
+        feature = "with-kernels",
+        target_os = "macos",
+        target_arch = "aarch64",
+        not(miri)
+    ))]
+    if m >= 16 && expected >= 32_768 {
+        let cur_addr = cur.as_mut_ptr() as usize;
+        let has_err = core::sync::atomic::AtomicBool::new(false);
+        let par_ok = jero_kernels_rvv::try_parallel_for_m5(m, |row_m| {
+            if has_err.load(core::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            let base = row_m * width;
+            // SAFETY: Disjoint `[base..base + width]` per row.
+            let cur_row =
+                unsafe { core::slice::from_raw_parts_mut((cur_addr as *mut f32).add(base), width) };
+            let sub_row = &sub_out[base..base + width];
+            let res = if width <= 4096 {
+                let mut stack_buf = [0.0_f32; 4096];
+                run_row(cur_row, sub_row, &mut stack_buf[..width])
+            } else {
+                let mut heap_buf = vec![0.0_f32; width];
+                run_row(cur_row, sub_row, &mut heap_buf)
+            };
+            if res.is_err() {
+                has_err.store(true, core::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        if par_ok && !has_err.load(core::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
+        if par_ok {
+            return Err(K3Error::TensorBoundsError {
+                tensor_name: "ngpt_residual_batch".to_owned(),
+                offset: 0,
+                byte_len: cur.len(),
+                buffer_len: sub_out.len(),
+                reason: "parallel nGPT residual update failed".to_owned(),
+            });
+        }
+    }
     for (cur_row, sub_row) in cur.chunks_exact_mut(width).zip(sub_out.chunks_exact(width)) {
-        apply_ngpt_residual_update_with_scratch_scaled(
-            cur_row,
-            sub_row,
-            alpha,
-            alpha_scale,
-            residual_scratch,
-        )?;
+        run_row(cur_row, sub_row, residual_scratch)?;
     }
     Ok(())
 }
@@ -2713,6 +2820,7 @@ struct DoryProjectedQkv<'a> {
 
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "zero-alloc attention QKV projection, dual-theta RoPE, and QK L2 norm helper"
 )]
 fn project_and_norm_attention_qkv(
@@ -2732,6 +2840,10 @@ fn project_and_norm_attention_qkv(
         wk,
         wv,
         wgate,
+        #[cfg(feature = "with-kernels")]
+        fused_qkvg,
+        #[cfg(feature = "with-kernels")]
+        fused_qkg,
         sqk,
         attn_gate,
         ..
@@ -2750,22 +2862,110 @@ fn project_and_norm_attention_qkv(
     let num_kv_heads = (recipe.num_kv_heads as usize).max(1).min(num_heads);
     let head_dim = (recipe.head_dim as usize).max(2);
     let q_dim = num_heads * head_dim;
+    #[cfg(feature = "with-kernels")]
+    let kv_dim = num_kv_heads * head_dim;
     validate_attention_scales(*physical_idx, sqk.len(), attn_gate.len(), q_dim)?;
 
     // Quantize `cur` once per required activation format across Wq, Wk, Wv, and Wgate.
     #[cfg(feature = "with-kernels")]
     {
-        project_siblings_m1(
-            state.cur,
-            &mut [
-                (&mut *projected.q, wq),
-                (&mut *projected.k, wk),
-                (&mut *projected.v, wv),
-                (&mut *projected.gate, wgate),
-            ],
-            scope,
-            workers,
-        )?;
+        if let Some(fused) = fused_qkvg {
+            let total_rows = 2 * q_dim + 2 * kv_dim;
+            let buf = scope.alloc_f32(total_rows)?;
+            project_cached_m1_row(fused, buf, state.cur, None, scope, workers)?;
+            projected.q.copy_from_slice(&buf[..q_dim]);
+            projected.k.copy_from_slice(&buf[q_dim..q_dim + kv_dim]);
+            projected
+                .v
+                .copy_from_slice(&buf[q_dim + kv_dim..q_dim + 2 * kv_dim]);
+            projected
+                .gate
+                .copy_from_slice(&buf[q_dim + 2 * kv_dim..total_rows]);
+        } else if let Some(fused) = fused_qkg {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64", not(miri)))]
+            let (grouped_ok, v_done) = {
+                let raw_mat = fused.as_raw_matrix();
+                let quant = raw_mat.quant;
+                let blk_elems = quant.block_elements();
+                let blk_bytes = quant.block_bytes();
+                let hidden = state.cur.len();
+                if matches!(quant, QuantType::Q4_K_M | QuantType::Q5_K | QuantType::Q6_K)
+                    && blk_elems > 0
+                    && hidden % blk_elems == 0
+                {
+                    let row_bytes = (hidden / blk_elems) * blk_bytes;
+                    let raw = raw_mat.raw;
+                    let q_bytes = &raw[..q_dim * row_bytes];
+                    let k_off = q_dim * row_bytes;
+                    let k_bytes = &raw[k_off..k_off + kv_dim * row_bytes];
+                    let g_off = k_off + kv_dim * row_bytes;
+                    let g_bytes = &raw[g_off..g_off + q_dim * row_bytes];
+                    let q8_k = jero_kernels_rvv::quantize_row_q8_k_in_scope(state.cur, scope)?;
+                    let wv_raw_opt = if wv.is_raw_iq() {
+                        let wvm = wv.as_raw_matrix();
+                        if matches!(
+                            wvm.quant,
+                            QuantType::Q4_K_M | QuantType::Q5_K | QuantType::Q6_K
+                        ) && wvm.quant.block_elements() > 0
+                            && hidden % wvm.quant.block_elements() == 0
+                        {
+                            Some((wvm.raw, wvm.quant))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((v_bytes, v_quant)) = wv_raw_opt {
+                        let mut specs = [
+                            (&mut *projected.q, q_bytes, q_dim, quant),
+                            (&mut *projected.k, k_bytes, kv_dim, quant),
+                            (&mut *projected.gate, g_bytes, q_dim, quant),
+                            (&mut *projected.v, v_bytes, kv_dim, v_quant),
+                        ];
+                        jero_kernels_rvv::gemv_prequant_group_q8k(&mut specs, q8_k)?;
+                        (true, true)
+                    } else {
+                        let mut specs = [
+                            (&mut *projected.q, q_bytes, q_dim, quant),
+                            (&mut *projected.k, k_bytes, kv_dim, quant),
+                            (&mut *projected.gate, g_bytes, q_dim, quant),
+                        ];
+                        jero_kernels_rvv::gemv_prequant_group_q8k(&mut specs, q8_k)?;
+                        (true, false)
+                    }
+                } else {
+                    (false, false)
+                }
+            };
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64", not(miri))))]
+            let (grouped_ok, v_done) = (false, false);
+            if !grouped_ok {
+                let total_rows = 2 * q_dim + kv_dim;
+                let buf = scope.alloc_f32(total_rows)?;
+                project_cached_m1_row(fused, buf, state.cur, None, scope, workers)?;
+                projected.q.copy_from_slice(&buf[..q_dim]);
+                projected.k.copy_from_slice(&buf[q_dim..q_dim + kv_dim]);
+                projected
+                    .gate
+                    .copy_from_slice(&buf[q_dim + kv_dim..total_rows]);
+            }
+            if !v_done {
+                project_cached_m1_row(wv, projected.v, state.cur, None, scope, workers)?;
+            }
+        } else {
+            project_siblings_m1(
+                state.cur,
+                &mut [
+                    (&mut *projected.q, wq),
+                    (&mut *projected.k, wk),
+                    (&mut *projected.v, wv),
+                    (&mut *projected.gate, wgate),
+                ],
+                scope,
+                workers,
+            )?;
+        }
     }
     #[cfg(not(feature = "with-kernels"))]
     {
@@ -2999,6 +3199,10 @@ fn run_dory_attention_batched_cached(
         wk,
         wv,
         wgate,
+        #[cfg(feature = "with-kernels")]
+        fused_qkvg,
+        #[cfg(feature = "with-kernels")]
+        fused_qkg,
         wo,
         sqk,
         attn_gate,
@@ -3027,19 +3231,239 @@ fn run_dory_attention_batched_cached(
 
     scratch.ensure_attention(m, q_dim, kv_dim, end_pos);
 
-    // Quantize [M, hidden_dim] activations once and reuse across Q, K, V, and attn_gate projections.
-    scratch.act_batch.prepare_into(cur, m, hidden_dim)?;
+    // Copy [M, hidden_dim] activations and pack 8x16 Q8 tiles only if any projection uses repacked storage.
+    #[cfg(feature = "with-kernels")]
+    let needs_attn_tiles =
+        !wq.is_raw_iq() || !wk.is_raw_iq() || !wv.is_raw_iq() || !wgate.is_raw_iq();
+    #[cfg(feature = "with-kernels")]
+    if needs_attn_tiles {
+        scratch
+            .act_batch
+            .prepare_into_with_quant(cur, m, hidden_dim, true)?;
+    }
+    #[cfg(not(feature = "with-kernels"))]
+    scratch
+        .act_batch
+        .prepare_into_with_quant(cur, m, hidden_dim, false)?;
     #[cfg(feature = "with-kernels")]
     {
         scratch.prequant.begin_batch(m, hidden_dim);
-        wq.project_batch_with_prequant(&mut scratch.q, &scratch.act_batch, &mut scratch.prequant)?;
-        wk.project_batch_with_prequant(&mut scratch.k, &scratch.act_batch, &mut scratch.prequant)?;
-        wv.project_batch_with_prequant(&mut scratch.v, &scratch.act_batch, &mut scratch.prequant)?;
-        wgate.project_batch_with_prequant(
-            &mut scratch.gate,
-            &scratch.act_batch,
-            &mut scratch.prequant,
-        )?;
+        let run_proj = |mat: &DoryCachedWeight,
+                        out: &mut [f32],
+                        act_batch: &DoryBatchAct,
+                        pq: &mut PreQuantizedInput| {
+            if needs_attn_tiles {
+                mat.project_batch_with_prequant(out, act_batch, pq)
+            } else {
+                mat.project_batch_raw_slice(out, cur, m, pq)
+            }
+        };
+        if let Some(fused) = fused_qkvg {
+            let total_cols = 2 * q_dim + 2 * kv_dim;
+            let total_elems = m * total_cols;
+            thread_local! {
+                static TL_DORY_QKVG_BATCH: std::cell::RefCell<Vec<f32>> =
+                    const { std::cell::RefCell::new(Vec::new()) };
+            }
+            let copy_split = |buf: &[f32], scratch: &mut DoryPrefillScratch| {
+                #[cfg(all(target_os = "macos", target_arch = "aarch64", not(miri)))]
+                if m >= 16 && total_elems >= 65_536 {
+                    let qa = scratch.q.as_mut_ptr() as usize;
+                    let ka = scratch.k.as_mut_ptr() as usize;
+                    let va = scratch.v.as_mut_ptr() as usize;
+                    let ga = scratch.gate.as_mut_ptr() as usize;
+                    if jero_kernels_rvv::try_parallel_for_m5(m, |tok| {
+                        let row = &buf[tok * total_cols..(tok + 1) * total_cols];
+                        // SAFETY: Disjoint token slices across `tok` workers.
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                row.as_ptr(),
+                                (qa as *mut f32).add(tok * q_dim),
+                                q_dim,
+                            );
+                            core::ptr::copy_nonoverlapping(
+                                row.as_ptr().add(q_dim),
+                                (ka as *mut f32).add(tok * kv_dim),
+                                kv_dim,
+                            );
+                            core::ptr::copy_nonoverlapping(
+                                row.as_ptr().add(q_dim + kv_dim),
+                                (va as *mut f32).add(tok * kv_dim),
+                                kv_dim,
+                            );
+                            core::ptr::copy_nonoverlapping(
+                                row.as_ptr().add(q_dim + 2 * kv_dim),
+                                (ga as *mut f32).add(tok * q_dim),
+                                q_dim,
+                            );
+                        }
+                    }) {
+                        return;
+                    }
+                }
+                for tok in 0..m {
+                    let row = &buf[tok * total_cols..(tok + 1) * total_cols];
+                    scratch.q[tok * q_dim..(tok + 1) * q_dim].copy_from_slice(&row[..q_dim]);
+                    scratch.k[tok * kv_dim..(tok + 1) * kv_dim]
+                        .copy_from_slice(&row[q_dim..q_dim + kv_dim]);
+                    scratch.v[tok * kv_dim..(tok + 1) * kv_dim]
+                        .copy_from_slice(&row[q_dim + kv_dim..q_dim + 2 * kv_dim]);
+                    scratch.gate[tok * q_dim..(tok + 1) * q_dim]
+                        .copy_from_slice(&row[q_dim + 2 * kv_dim..total_cols]);
+                }
+            };
+            let ran = TL_DORY_QKVG_BATCH.try_with(|cell| {
+                let mut buf = cell.borrow_mut();
+                if buf.len() < total_elems {
+                    buf.resize(total_elems, 0.0_f32);
+                }
+                run_proj(
+                    fused,
+                    &mut buf[..total_elems],
+                    &scratch.act_batch,
+                    &mut scratch.prequant,
+                )?;
+                copy_split(&buf[..total_elems], scratch);
+                Ok::<(), K3Error>(())
+            });
+            if let Ok(res) = ran {
+                res?;
+            } else {
+                let mut buf = vec![0.0_f32; total_elems];
+                run_proj(fused, &mut buf, &scratch.act_batch, &mut scratch.prequant)?;
+                copy_split(&buf, scratch);
+            }
+        } else if let Some(fused) = fused_qkg {
+            let total_cols = 2 * q_dim + kv_dim;
+            let total_elems = m * total_cols;
+            thread_local! {
+                static TL_DORY_QKG_BATCH: std::cell::RefCell<Vec<f32>> =
+                    const { std::cell::RefCell::new(Vec::new()) };
+            }
+            let copy_split = |buf: &[f32], scratch: &mut DoryPrefillScratch| {
+                #[cfg(all(target_os = "macos", target_arch = "aarch64", not(miri)))]
+                if m >= 16 && total_elems >= 65_536 {
+                    let qa = scratch.q.as_mut_ptr() as usize;
+                    let ka = scratch.k.as_mut_ptr() as usize;
+                    let ga = scratch.gate.as_mut_ptr() as usize;
+                    if jero_kernels_rvv::try_parallel_for_m5(m, |tok| {
+                        let row = &buf[tok * total_cols..(tok + 1) * total_cols];
+                        // SAFETY: Disjoint token slices across `tok` workers.
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                row.as_ptr(),
+                                (qa as *mut f32).add(tok * q_dim),
+                                q_dim,
+                            );
+                            core::ptr::copy_nonoverlapping(
+                                row.as_ptr().add(q_dim),
+                                (ka as *mut f32).add(tok * kv_dim),
+                                kv_dim,
+                            );
+                            core::ptr::copy_nonoverlapping(
+                                row.as_ptr().add(q_dim + kv_dim),
+                                (ga as *mut f32).add(tok * q_dim),
+                                q_dim,
+                            );
+                        }
+                    }) {
+                        return;
+                    }
+                }
+                for tok in 0..m {
+                    let row = &buf[tok * total_cols..(tok + 1) * total_cols];
+                    scratch.q[tok * q_dim..(tok + 1) * q_dim].copy_from_slice(&row[..q_dim]);
+                    scratch.k[tok * kv_dim..(tok + 1) * kv_dim]
+                        .copy_from_slice(&row[q_dim..q_dim + kv_dim]);
+                    scratch.gate[tok * q_dim..(tok + 1) * q_dim]
+                        .copy_from_slice(&row[q_dim + kv_dim..total_cols]);
+                }
+            };
+            let run_qkg_and_v = |buf: &mut [f32],
+                                 scratch: &mut DoryPrefillScratch|
+             -> Result<(), K3Error> {
+                #[cfg(all(target_os = "macos", target_arch = "aarch64", not(miri)))]
+                let grouped_mps_ok = if fused.is_raw_iq() && wv.is_raw_iq() {
+                    let qkg_raw = fused.as_raw_matrix();
+                    let wv_raw = wv.as_raw_matrix();
+                    let qkg_shape = [qkg_raw.total_rows, qkg_raw.cols];
+                    let wv_shape = [wv_raw.total_rows, wv_raw.cols];
+                    if let (Ok(qkg_view), Ok(wv_view)) = (
+                        TensorView::from_bytes(
+                            qkg_raw.name,
+                            qkg_raw.quant,
+                            &qkg_shape,
+                            0,
+                            qkg_raw.raw,
+                        ),
+                        TensorView::from_bytes(wv_raw.name, wv_raw.quant, &wv_shape, 0, wv_raw.raw),
+                    ) {
+                        let mut specs = [
+                            (&qkg_view, &mut *buf),
+                            (&wv_view, &mut scratch.v[..m * kv_dim]),
+                        ];
+                        jero_kernels_rvv::try_mps_gemm_quant_group_nt(
+                            m, hidden_dim, cur, &mut specs,
+                        )
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                #[cfg(not(all(target_os = "macos", target_arch = "aarch64", not(miri))))]
+                let grouped_mps_ok = false;
+                if !grouped_mps_ok {
+                    run_proj(fused, buf, &scratch.act_batch, &mut scratch.prequant)?;
+                    run_proj(
+                        wv,
+                        &mut scratch.v,
+                        &scratch.act_batch,
+                        &mut scratch.prequant,
+                    )?;
+                }
+                copy_split(buf, scratch);
+                Ok(())
+            };
+            let ran = TL_DORY_QKG_BATCH.try_with(|cell| {
+                let mut buf = cell.borrow_mut();
+                if buf.len() < total_elems {
+                    buf.resize(total_elems, 0.0_f32);
+                }
+                run_qkg_and_v(&mut buf[..total_elems], scratch)
+            });
+            if let Ok(res) = ran {
+                res?;
+            } else {
+                let mut buf = vec![0.0_f32; total_elems];
+                run_qkg_and_v(&mut buf, scratch)?;
+            }
+        } else {
+            run_proj(
+                wq,
+                &mut scratch.q,
+                &scratch.act_batch,
+                &mut scratch.prequant,
+            )?;
+            run_proj(
+                wk,
+                &mut scratch.k,
+                &scratch.act_batch,
+                &mut scratch.prequant,
+            )?;
+            run_proj(
+                wv,
+                &mut scratch.v,
+                &scratch.act_batch,
+                &mut scratch.prequant,
+            )?;
+            run_proj(
+                wgate,
+                &mut scratch.gate,
+                &scratch.act_batch,
+                &mut scratch.prequant,
+            )?;
+        }
     }
     #[cfg(not(feature = "with-kernels"))]
     {
@@ -3055,6 +3479,11 @@ fn run_dory_attention_batched_cached(
     } else {
         recipe.rope_theta_full
     };
+    let (cos_tab, sin_tab): (&[f32], &[f32]) = if use_swa {
+        (&scratch.cos_swa, &scratch.sin_swa)
+    } else {
+        (&scratch.cos_full, &scratch.sin_full)
+    };
     let init_std = recipe.init_std.max(1e-6);
     let sqrt_head_dim = (head_dim as f32).sqrt();
     apply_batched_rope_and_qk_sqk(
@@ -3069,6 +3498,8 @@ fn run_dory_attention_batched_cached(
         theta,
         sqrt_head_dim,
         init_std,
+        cos_tab,
+        sin_tab,
     );
 
     write_batched_kv_slice(
@@ -3099,20 +3530,58 @@ fn run_dory_attention_batched_cached(
         init_std,
     );
 
-    scratch
-        .act_batch
-        .prepare_into(&scratch.attn_heads_out, m, q_dim)?;
+    #[cfg(all(
+        feature = "with-kernels",
+        target_os = "macos",
+        target_arch = "aarch64",
+        not(miri)
+    ))]
+    if m >= 16 && wo.is_raw_iq() {
+        let wo_raw = wo.as_raw_matrix();
+        if jero_kernels_rvv::try_mps_dory_wo_l2norm_nt(
+            m,
+            hidden_dim,
+            q_dim,
+            &scratch.attn_heads_out,
+            wo_raw.quant,
+            wo_raw.raw,
+            wo_raw.name,
+            DORY_L2_EPS,
+            &mut scratch.sub_out,
+        ) {
+            return Ok(());
+        }
+    }
+    #[cfg(feature = "with-kernels")]
+    let needs_wo_tiles = !wo.is_raw_iq();
     #[cfg(feature = "with-kernels")]
     {
         scratch.prequant.begin_batch(m, q_dim);
-        wo.project_batch_with_prequant(
-            &mut scratch.sub_out,
-            &scratch.act_batch,
-            &mut scratch.prequant,
-        )?;
+        if needs_wo_tiles {
+            scratch
+                .act_batch
+                .prepare_into_with_quant(&scratch.attn_heads_out, m, q_dim, true)?;
+            wo.project_batch_with_prequant(
+                &mut scratch.sub_out,
+                &scratch.act_batch,
+                &mut scratch.prequant,
+            )?;
+        } else {
+            wo.project_batch_raw_slice(
+                &mut scratch.sub_out,
+                &scratch.attn_heads_out,
+                m,
+                &mut scratch.prequant,
+            )?;
+        }
     }
     #[cfg(not(feature = "with-kernels"))]
-    wo.project_batch_prepared(&mut scratch.sub_out, &scratch.act_batch)?;
+    {
+        scratch
+            .act_batch
+            .prepare_into_with_quant(&scratch.attn_heads_out, m, q_dim, false)?;
+        wo.project_batch_prepared(&mut scratch.sub_out, &scratch.act_batch)?;
+    }
     l2_normalize_rows_in_place(&mut scratch.sub_out, hidden_dim, DORY_L2_EPS);
     Ok(())
 }
@@ -3133,37 +3602,37 @@ fn apply_batched_rope_and_qk_sqk(
     theta: f32,
     sqrt_head_dim: f32,
     init_std: f32,
+    cos_tab: &[f32],
+    sin_tab: &[f32],
 ) {
     let q_dim = num_heads * head_dim;
     let kv_dim = num_kv_heads * head_dim;
-    #[cfg(not(miri))]
-    if m >= 8 && rayon::current_num_threads() > 1 {
-        q.par_chunks_exact_mut(q_dim)
-            .zip(k.par_chunks_exact_mut(kv_dim))
-            .enumerate()
-            .for_each(|(row_m, (q_row, k_row))| {
-                let pos = start_pos + row_m;
-                apply_neox_rope(q_row, num_heads, head_dim, pos, theta);
-                apply_neox_rope(k_row, num_kv_heads, head_dim, pos, theta);
-                apply_qk_head_norm_and_sqk(
-                    q_row,
-                    k_row,
-                    qk_scale,
-                    num_heads,
-                    num_kv_heads,
-                    head_dim,
-                    sqrt_head_dim,
-                    init_std,
-                );
-            });
-        return;
-    }
-    for row_m in 0..m {
-        let pos = start_pos + row_m;
-        let q_row = &mut q[row_m * q_dim..(row_m + 1) * q_dim];
-        let k_row = &mut k[row_m * kv_dim..(row_m + 1) * kv_dim];
-        apply_neox_rope(q_row, num_heads, head_dim, pos, theta);
-        apply_neox_rope(k_row, num_kv_heads, head_dim, pos, theta);
+    let half_hd = head_dim / 2;
+    let use_tab = cos_tab.len() >= m.saturating_mul(half_hd)
+        && sin_tab.len() >= m.saturating_mul(half_hd)
+        && half_hd > 0;
+    let run_row = |q_row: &mut [f32], k_row: &mut [f32], row_m: usize| {
+        if use_tab {
+            let off = row_m * half_hd;
+            let _ = apply_neox_rope_with_cos_sin(
+                q_row,
+                num_heads,
+                head_dim,
+                &cos_tab[off..off + half_hd],
+                &sin_tab[off..off + half_hd],
+            );
+            let _ = apply_neox_rope_with_cos_sin(
+                k_row,
+                num_kv_heads,
+                head_dim,
+                &cos_tab[off..off + half_hd],
+                &sin_tab[off..off + half_hd],
+            );
+        } else {
+            let pos = start_pos + row_m;
+            apply_neox_rope(q_row, num_heads, head_dim, pos, theta);
+            apply_neox_rope(k_row, num_kv_heads, head_dim, pos, theta);
+        }
         apply_qk_head_norm_and_sqk(
             q_row,
             k_row,
@@ -3174,6 +3643,43 @@ fn apply_batched_rope_and_qk_sqk(
             sqrt_head_dim,
             init_std,
         );
+    };
+    #[cfg(all(
+        feature = "with-kernels",
+        target_os = "macos",
+        target_arch = "aarch64",
+        not(miri)
+    ))]
+    if m >= 16 {
+        let qa = q.as_mut_ptr() as usize;
+        let ka = k.as_mut_ptr() as usize;
+        if jero_kernels_rvv::try_parallel_for_m5(m, |row_m| {
+            // SAFETY: Each `row_m` accesses disjoint `[row_m * dim..(row_m + 1) * dim]` rows.
+            let q_row = unsafe {
+                core::slice::from_raw_parts_mut((qa as *mut f32).add(row_m * q_dim), q_dim)
+            };
+            let k_row =
+                // SAFETY: Each `row_m` accesses disjoint `[row_m * kv_dim..(row_m + 1) * kv_dim]`.
+                unsafe { core::slice::from_raw_parts_mut((ka as *mut f32).add(row_m * kv_dim), kv_dim) };
+            run_row(q_row, k_row, row_m);
+        }) {
+            return;
+        }
+    }
+    #[cfg(all(not(miri), not(all(target_os = "macos", target_arch = "aarch64"))))]
+    if m >= 8 && rayon::current_num_threads() > 1 {
+        q.par_chunks_exact_mut(q_dim)
+            .zip(k.par_chunks_exact_mut(kv_dim))
+            .enumerate()
+            .for_each(|(row_m, (q_row, k_row))| {
+                run_row(q_row, k_row, row_m);
+            });
+        return;
+    }
+    for row_m in 0..m {
+        let q_row = &mut q[row_m * q_dim..(row_m + 1) * q_dim];
+        let k_row = &mut k[row_m * kv_dim..(row_m + 1) * kv_dim];
+        run_row(q_row, k_row, row_m);
     }
 }
 
@@ -3389,6 +3895,50 @@ fn accumulate_causal_gqa_row(
     }
 }
 
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+#[inline]
+unsafe fn exp_neg_neon_dory(
+    vx: core::arch::aarch64::float32x4_t,
+) -> core::arch::aarch64::float32x4_t {
+    use core::arch::aarch64::{
+        vaddq_s32, vbslq_f32, vcgtq_f32, vcltq_f32, vcvtaq_s32_f32, vcvtq_f32_s32, vdupq_n_f32,
+        vdupq_n_s32, vfmaq_f32, vfmsq_f32, vmaxq_f32, vminq_f32, vmulq_f32, vnegq_f32,
+        vreinterpretq_f32_s32, vshlq_n_s32,
+    };
+    // SAFETY: Pure NEON polynomial matching `exp(-x)` with underflow/overflow clamps at +-88.
+    unsafe {
+        let raw = vnegq_f32(vx);
+        let v_min_x = vdupq_n_f32(-88.0_f32);
+        let v_max_x = vdupq_n_f32(88.0_f32);
+        let clamped = vminq_f32(vmaxq_f32(raw, v_min_x), v_max_x);
+        let v_one = vdupq_n_f32(1.0_f32);
+        let k_i = vcvtaq_s32_f32(vmulq_f32(clamped, vdupq_n_f32(core::f32::consts::LOG2_E)));
+        let k_f = vcvtq_f32_s32(k_i);
+        let rem = vfmsq_f32(
+            vfmsq_f32(clamped, k_f, vdupq_n_f32(0.693_145_75_f32)),
+            k_f,
+            vdupq_n_f32(1.428_606_8e-6_f32),
+        );
+        let mut poly = vfmaq_f32(
+            vdupq_n_f32(1.0_f32 / 120.0_f32),
+            vdupq_n_f32(1.0_f32 / 720.0_f32),
+            rem,
+        );
+        poly = vfmaq_f32(vdupq_n_f32(1.0_f32 / 24.0_f32), poly, rem);
+        poly = vfmaq_f32(vdupq_n_f32(1.0_f32 / 6.0_f32), poly, rem);
+        poly = vfmaq_f32(vdupq_n_f32(0.5_f32), poly, rem);
+        poly = vfmaq_f32(v_one, poly, rem);
+        poly = vfmaq_f32(v_one, poly, rem);
+        let pow2 = vreinterpretq_f32_s32(vshlq_n_s32::<23>(vaddq_s32(k_i, vdupq_n_s32(127))));
+        let finite = vbslq_f32(
+            vcltq_f32(raw, v_min_x),
+            vdupq_n_f32(0.0),
+            vmulq_f32(poly, pow2),
+        );
+        vbslq_f32(vcgtq_f32(raw, v_max_x), vdupq_n_f32(f32::INFINITY), finite)
+    }
+}
+
 fn apply_attention_sigmoid_gate_and_norm(
     attn_heads_out: &mut [f32],
     gate: &[f32],
@@ -3403,16 +3953,63 @@ fn apply_attention_sigmoid_gate_and_norm(
     } else {
         1.0
     };
-    for row_m in 0..m {
-        let attn_row = &mut attn_heads_out[row_m * q_dim..(row_m + 1) * q_dim];
-        let gate_row = &gate[row_m * q_dim..(row_m + 1) * q_dim];
-        for i in 0..q_dim {
-            let gs = gate_scale[i] * sqrt_gate_init / init_std;
-            let scaled_gate = gate_row[i] * (gs * gs);
+    let coeff = sqrt_gate_init / init_std;
+    let run_row = |attn_row: &mut [f32], gate_row: &[f32]| {
+        #[allow(unused_mut)]
+        let mut i = 0_usize;
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+        {
+            use core::arch::aarch64::{
+                vaddq_f32, vdivq_f32, vdupq_n_f32, vld1q_f32, vmulq_f32, vst1q_f32,
+            };
+            // SAFETY: NEON is mandatory on aarch64; all loads/stores stay `< q_dim`.
+            unsafe {
+                let v_one = vdupq_n_f32(1.0_f32);
+                let v_c = vdupq_n_f32(coeff);
+                let pa = attn_row.as_mut_ptr();
+                let pg = gate_row.as_ptr();
+                let ps = gate_scale.as_ptr();
+                while i + 4 <= q_dim {
+                    let gs = vmulq_f32(vld1q_f32(ps.add(i)), v_c);
+                    let sg = vmulq_f32(vld1q_f32(pg.add(i)), vmulq_f32(gs, gs));
+                    let sig = vdivq_f32(v_one, vaddq_f32(v_one, exp_neg_neon_dory(sg)));
+                    vst1q_f32(pa.add(i), vmulq_f32(vld1q_f32(pa.add(i)), sig));
+                    i += 4;
+                }
+            }
+        }
+        for j in i..q_dim {
+            let gs = gate_scale[j] * coeff;
+            let scaled_gate = gate_row[j] * (gs * gs);
             let sig = 1.0_f32 / (1.0_f32 + (-scaled_gate).exp());
-            attn_row[i] *= sig;
+            attn_row[j] *= sig;
         }
         l2_normalize_in_place(attn_row, DORY_L2_EPS);
+    };
+    #[cfg(all(
+        feature = "with-kernels",
+        target_os = "macos",
+        target_arch = "aarch64",
+        not(miri)
+    ))]
+    if m >= 16 && m.saturating_mul(q_dim) >= 131_072 {
+        let aa = attn_heads_out.as_mut_ptr() as usize;
+        if jero_kernels_rvv::try_parallel_for_m5(m, |row_m| {
+            let off = row_m * q_dim;
+            // SAFETY: Disjoint `[off..off + q_dim]` per row.
+            let attn_row =
+                unsafe { core::slice::from_raw_parts_mut((aa as *mut f32).add(off), q_dim) };
+            run_row(attn_row, &gate[off..off + q_dim]);
+        }) {
+            return;
+        }
+    }
+    for row_m in 0..m {
+        let off = row_m * q_dim;
+        run_row(
+            &mut attn_heads_out[off..off + q_dim],
+            &gate[off..off + q_dim],
+        );
     }
 }
 
@@ -3461,6 +4058,10 @@ fn run_dory_mlp_cached(
     Ok(sub_out.to_vec())
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "executes cached and uncached Dory SwiGLU MLP sublayer in caller scratch scope"
+)]
 fn run_dory_mlp_in_scope(
     recipe: &DoryRecipe,
     sublayer: &DoryPhysicalSubLayer,
@@ -3473,6 +4074,8 @@ fn run_dory_mlp_in_scope(
         physical_idx,
         wup,
         wgate,
+        #[cfg(feature = "with-kernels")]
+        fused_gate_up,
         wdown,
         suv,
         mlp_gate,
@@ -3499,12 +4102,49 @@ fn run_dory_mlp_in_scope(
     // Quantize `cur` once per required activation format across Wgate and Wup.
     #[cfg(feature = "with-kernels")]
     {
-        project_siblings_m1(
-            cur,
-            &mut [(&mut *gate, wgate), (&mut *up, wup)],
-            scope,
-            workers,
-        )?;
+        if let Some(fused) = fused_gate_up {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64", not(miri)))]
+            let grouped_ok = {
+                let raw_mat = fused.as_raw_matrix();
+                let quant = raw_mat.quant;
+                let blk_elems = quant.block_elements();
+                let blk_bytes = quant.block_bytes();
+                if matches!(quant, QuantType::Q4_K_M | QuantType::Q5_K | QuantType::Q6_K)
+                    && blk_elems > 0
+                    && hidden_dim % blk_elems == 0
+                {
+                    let row_bytes = (hidden_dim / blk_elems) * blk_bytes;
+                    let raw = raw_mat.raw;
+                    let g_bytes = &raw[..ffn_dim * row_bytes];
+                    let u_bytes = &raw[ffn_dim * row_bytes..2 * ffn_dim * row_bytes];
+                    let q8_k = jero_kernels_rvv::quantize_row_q8_k_in_scope(cur, scope)?;
+                    let mut specs = [
+                        (&mut *gate, g_bytes, ffn_dim, quant),
+                        (&mut *up, u_bytes, ffn_dim, quant),
+                    ];
+                    jero_kernels_rvv::gemv_prequant_group_q8k(&mut specs, q8_k)?;
+                    true
+                } else {
+                    false
+                }
+            };
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64", not(miri))))]
+            let grouped_ok = false;
+            if !grouped_ok {
+                let total_rows = 2 * ffn_dim;
+                let buf = scope.alloc_f32(total_rows)?;
+                project_cached_m1_row(fused, buf, cur, None, scope, workers)?;
+                gate.copy_from_slice(&buf[..ffn_dim]);
+                up.copy_from_slice(&buf[ffn_dim..total_rows]);
+            }
+        } else {
+            project_siblings_m1(
+                cur,
+                &mut [(&mut *gate, wgate), (&mut *up, wup)],
+                scope,
+                workers,
+            )?;
+        }
     }
     #[cfg(not(feature = "with-kernels"))]
     {
@@ -3606,6 +4246,10 @@ fn validate_mlp_scales(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "executes batched cached Dory MLP sublayer with MPS and CPU fallback"
+)]
 fn run_dory_mlp_batched_cached(
     recipe: &DoryRecipe,
     cur: &[f32],
@@ -3617,6 +4261,8 @@ fn run_dory_mlp_batched_cached(
         physical_idx,
         wup,
         wgate,
+        #[cfg(feature = "with-kernels")]
+        fused_gate_up,
         wdown,
         suv,
         mlp_gate,
@@ -3639,53 +4285,175 @@ fn run_dory_mlp_batched_cached(
 
     scratch.ensure_mlp(m, ffn_dim);
 
-    // Quantize [M, hidden_dim] activations once and reuse across ffn_gate and ffn_up.
-    scratch.act_batch.prepare_into(cur, m, hidden_dim)?;
-    #[cfg(feature = "with-kernels")]
+    // Copy [M, hidden_dim] activations and pack 8x16 Q8 tiles only if any projection uses repacked storage.
+    #[cfg(all(
+        feature = "with-kernels",
+        target_os = "macos",
+        target_arch = "aarch64",
+        not(miri)
+    ))]
+    if m >= 16
+        && let Some(fused) = fused_gate_up
+        && fused.is_raw_iq()
+        && wdown.is_raw_iq()
     {
-        scratch.prequant.begin_batch(m, hidden_dim);
-        wgate.project_batch_with_prequant(
-            &mut scratch.mlp_gate,
-            &scratch.act_batch,
-            &mut scratch.prequant,
-        )?;
-        wup.project_batch_with_prequant(
-            &mut scratch.mlp_up,
-            &scratch.act_batch,
-            &mut scratch.prequant,
-        )?;
+        let gu_raw = fused.as_raw_matrix();
+        let wd_raw = wdown.as_raw_matrix();
+        if jero_kernels_rvv::try_mps_dory_mlp_sublayer_nt(
+            m,
+            hidden_dim,
+            ffn_dim,
+            cur,
+            gu_raw.quant,
+            gu_raw.raw,
+            gu_raw.name,
+            mlp_gate.as_slice(),
+            suv.as_slice(),
+            wd_raw.quant,
+            wd_raw.raw,
+            wd_raw.name,
+            DORY_L2_EPS,
+            &mut scratch.sub_out,
+        ) {
+            return Ok(());
+        }
+    }
+    #[cfg(feature = "with-kernels")]
+    let needs_mlp_tiles = !wgate.is_raw_iq() || !wup.is_raw_iq();
+    #[cfg(feature = "with-kernels")]
+    if needs_mlp_tiles {
+        scratch
+            .act_batch
+            .prepare_into_with_quant(cur, m, hidden_dim, true)?;
     }
     #[cfg(not(feature = "with-kernels"))]
-    {
-        wgate.project_batch_prepared(&mut scratch.mlp_gate, &scratch.act_batch)?;
-        wup.project_batch_prepared(&mut scratch.mlp_up, &scratch.act_batch)?;
-    }
-
-    apply_mlp_swiglu_and_norm(
-        &mut scratch.hidden_ffn,
-        &scratch.mlp_gate,
-        &scratch.mlp_up,
-        mlp_gate.as_slice(),
-        suv.as_slice(),
-        m,
-        ffn_dim,
-        hidden_dim,
-    );
-
     scratch
         .act_batch
-        .prepare_into(&scratch.hidden_ffn, m, ffn_dim)?;
+        .prepare_into_with_quant(cur, m, hidden_dim, false)?;
+    #[cfg(feature = "with-kernels")]
+    let mlp_swiglu_done = {
+        scratch.prequant.begin_batch(m, hidden_dim);
+        let run_mlp = |mat: &DoryCachedWeight,
+                       out: &mut [f32],
+                       act_batch: &DoryBatchAct,
+                       pq: &mut PreQuantizedInput| {
+            if needs_mlp_tiles {
+                mat.project_batch_with_prequant(out, act_batch, pq)
+            } else {
+                mat.project_batch_raw_slice(out, cur, m, pq)
+            }
+        };
+        if let Some(fused) = fused_gate_up {
+            let total_cols = 2 * ffn_dim;
+            let total_elems = m * total_cols;
+            thread_local! {
+                static TL_DORY_GU_BATCH: std::cell::RefCell<Vec<f32>> =
+                    const { std::cell::RefCell::new(Vec::new()) };
+            }
+            let ran = TL_DORY_GU_BATCH.try_with(|cell| {
+                let mut buf = cell.borrow_mut();
+                if buf.len() < total_elems {
+                    buf.resize(total_elems, 0.0_f32);
+                }
+                run_mlp(
+                    fused,
+                    &mut buf[..total_elems],
+                    &scratch.act_batch,
+                    &mut scratch.prequant,
+                )?;
+                apply_mlp_swiglu_interleaved_and_norm(
+                    &mut scratch.hidden_ffn,
+                    &buf[..total_elems],
+                    mlp_gate.as_slice(),
+                    suv.as_slice(),
+                    m,
+                    ffn_dim,
+                    hidden_dim,
+                );
+                Ok::<(), K3Error>(())
+            });
+            if let Ok(res) = ran {
+                res?;
+            } else {
+                let mut buf = vec![0.0_f32; total_elems];
+                run_mlp(fused, &mut buf, &scratch.act_batch, &mut scratch.prequant)?;
+                apply_mlp_swiglu_interleaved_and_norm(
+                    &mut scratch.hidden_ffn,
+                    &buf,
+                    mlp_gate.as_slice(),
+                    suv.as_slice(),
+                    m,
+                    ffn_dim,
+                    hidden_dim,
+                );
+            }
+            true
+        } else {
+            run_mlp(
+                wgate,
+                &mut scratch.mlp_gate,
+                &scratch.act_batch,
+                &mut scratch.prequant,
+            )?;
+            run_mlp(
+                wup,
+                &mut scratch.mlp_up,
+                &scratch.act_batch,
+                &mut scratch.prequant,
+            )?;
+            false
+        }
+    };
+    #[cfg(not(feature = "with-kernels"))]
+    let mlp_swiglu_done = {
+        wgate.project_batch_prepared(&mut scratch.mlp_gate, &scratch.act_batch)?;
+        wup.project_batch_prepared(&mut scratch.mlp_up, &scratch.act_batch)?;
+        false
+    };
+
+    if !mlp_swiglu_done {
+        apply_mlp_swiglu_and_norm(
+            &mut scratch.hidden_ffn,
+            &scratch.mlp_gate,
+            &scratch.mlp_up,
+            mlp_gate.as_slice(),
+            suv.as_slice(),
+            m,
+            ffn_dim,
+            hidden_dim,
+        );
+    }
+
+    #[cfg(feature = "with-kernels")]
+    let needs_wdown_tiles = !wdown.is_raw_iq();
     #[cfg(feature = "with-kernels")]
     {
         scratch.prequant.begin_batch(m, ffn_dim);
-        wdown.project_batch_with_prequant(
-            &mut scratch.sub_out,
-            &scratch.act_batch,
-            &mut scratch.prequant,
-        )?;
+        if needs_wdown_tiles {
+            scratch
+                .act_batch
+                .prepare_into_with_quant(&scratch.hidden_ffn, m, ffn_dim, true)?;
+            wdown.project_batch_with_prequant(
+                &mut scratch.sub_out,
+                &scratch.act_batch,
+                &mut scratch.prequant,
+            )?;
+        } else {
+            wdown.project_batch_raw_slice(
+                &mut scratch.sub_out,
+                &scratch.hidden_ffn,
+                m,
+                &mut scratch.prequant,
+            )?;
+        }
     }
     #[cfg(not(feature = "with-kernels"))]
-    wdown.project_batch_prepared(&mut scratch.sub_out, &scratch.act_batch)?;
+    {
+        scratch
+            .act_batch
+            .prepare_into_with_quant(&scratch.hidden_ffn, m, ffn_dim, false)?;
+        wdown.project_batch_prepared(&mut scratch.sub_out, &scratch.act_batch)?;
+    }
     l2_normalize_rows_in_place(&mut scratch.sub_out, hidden_dim, DORY_L2_EPS);
     Ok(())
 }
@@ -3706,18 +4474,145 @@ fn apply_mlp_swiglu_and_norm(
     hidden_dim: usize,
 ) {
     let sqrt_embd = (hidden_dim as f32).sqrt();
-    for row_m in 0..m {
-        let base = row_m * ffn_dim;
-        let out_row = &mut hidden_ffn[base..base + ffn_dim];
-        let gate_row = &gate[base..base + ffn_dim];
-        let up_row = &up[base..base + ffn_dim];
-        for i in 0..ffn_dim {
-            let g = gate_row[i] * (gate_scale[i] * sqrt_embd);
-            let u = up_row[i] * (up_scale[i] * sqrt_embd);
+    let run_row = |out_row: &mut [f32], gate_row: &[f32], up_row: &[f32]| {
+        #[allow(unused_mut)]
+        let mut i = 0_usize;
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+        {
+            use core::arch::aarch64::{
+                vaddq_f32, vdivq_f32, vdupq_n_f32, vld1q_f32, vmulq_f32, vst1q_f32,
+            };
+            // SAFETY: NEON is mandatory on aarch64; all loads/stores stay `< ffn_dim`.
+            unsafe {
+                let v_one = vdupq_n_f32(1.0_f32);
+                let v_se = vdupq_n_f32(sqrt_embd);
+                let po = out_row.as_mut_ptr();
+                let pg = gate_row.as_ptr();
+                let pu = up_row.as_ptr();
+                let pgs = gate_scale.as_ptr();
+                let pus = up_scale.as_ptr();
+                while i + 4 <= ffn_dim {
+                    let g = vmulq_f32(vld1q_f32(pg.add(i)), vmulq_f32(vld1q_f32(pgs.add(i)), v_se));
+                    let u = vmulq_f32(vld1q_f32(pu.add(i)), vmulq_f32(vld1q_f32(pus.add(i)), v_se));
+                    let silu_g = vdivq_f32(g, vaddq_f32(v_one, exp_neg_neon_dory(g)));
+                    vst1q_f32(po.add(i), vmulq_f32(silu_g, u));
+                    i += 4;
+                }
+            }
+        }
+        for j in i..ffn_dim {
+            let g = gate_row[j] * (gate_scale[j] * sqrt_embd);
+            let u = up_row[j] * (up_scale[j] * sqrt_embd);
             let silu_g = g / (1.0_f32 + (-g).exp());
-            out_row[i] = silu_g * u;
+            out_row[j] = silu_g * u;
         }
         l2_normalize_in_place(out_row, DORY_L2_EPS);
+    };
+    #[cfg(all(
+        feature = "with-kernels",
+        target_os = "macos",
+        target_arch = "aarch64",
+        not(miri)
+    ))]
+    if m >= 16 && m.saturating_mul(ffn_dim) >= 131_072 {
+        let oa = hidden_ffn.as_mut_ptr() as usize;
+        if jero_kernels_rvv::try_parallel_for_m5(m, |row_m| {
+            let base = row_m * ffn_dim;
+            // SAFETY: Disjoint `[base..base + ffn_dim]` per row.
+            let out_row =
+                unsafe { core::slice::from_raw_parts_mut((oa as *mut f32).add(base), ffn_dim) };
+            run_row(
+                out_row,
+                &gate[base..base + ffn_dim],
+                &up[base..base + ffn_dim],
+            );
+        }) {
+            return;
+        }
+    }
+    for row_m in 0..m {
+        let base = row_m * ffn_dim;
+        run_row(
+            &mut hidden_ffn[base..base + ffn_dim],
+            &gate[base..base + ffn_dim],
+            &up[base..base + ffn_dim],
+        );
+    }
+}
+
+#[cfg(feature = "with-kernels")]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "fused interleaved [gate|up] SwiGLU + hyperspherical L2 normalization across M rows"
+)]
+fn apply_mlp_swiglu_interleaved_and_norm(
+    hidden_ffn: &mut [f32],
+    fused_gu: &[f32],
+    gate_scale: &[f32],
+    up_scale: &[f32],
+    m: usize,
+    ffn_dim: usize,
+    hidden_dim: usize,
+) {
+    let sqrt_embd = (hidden_dim as f32).sqrt();
+    let stride = 2 * ffn_dim;
+    let run_row = |out_row: &mut [f32], gu_row: &[f32]| {
+        let gate_row = &gu_row[..ffn_dim];
+        let up_row = &gu_row[ffn_dim..stride];
+        #[allow(unused_mut)]
+        let mut i = 0_usize;
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+        {
+            use core::arch::aarch64::{
+                vaddq_f32, vdivq_f32, vdupq_n_f32, vld1q_f32, vmulq_f32, vst1q_f32,
+            };
+            // SAFETY: NEON is mandatory on aarch64; all loads/stores stay `< ffn_dim`.
+            unsafe {
+                let v_one = vdupq_n_f32(1.0_f32);
+                let v_se = vdupq_n_f32(sqrt_embd);
+                let po = out_row.as_mut_ptr();
+                let pg = gate_row.as_ptr();
+                let pu = up_row.as_ptr();
+                let pgs = gate_scale.as_ptr();
+                let pus = up_scale.as_ptr();
+                while i + 4 <= ffn_dim {
+                    let g = vmulq_f32(vld1q_f32(pg.add(i)), vmulq_f32(vld1q_f32(pgs.add(i)), v_se));
+                    let u = vmulq_f32(vld1q_f32(pu.add(i)), vmulq_f32(vld1q_f32(pus.add(i)), v_se));
+                    let silu_g = vdivq_f32(g, vaddq_f32(v_one, exp_neg_neon_dory(g)));
+                    vst1q_f32(po.add(i), vmulq_f32(silu_g, u));
+                    i += 4;
+                }
+            }
+        }
+        for j in i..ffn_dim {
+            let g = gate_row[j] * (gate_scale[j] * sqrt_embd);
+            let u = up_row[j] * (up_scale[j] * sqrt_embd);
+            let silu_g = g / (1.0_f32 + (-g).exp());
+            out_row[j] = silu_g * u;
+        }
+        l2_normalize_in_place(out_row, DORY_L2_EPS);
+    };
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", not(miri)))]
+    if m >= 16 && m.saturating_mul(ffn_dim) >= 65_536 {
+        let oa = hidden_ffn.as_mut_ptr() as usize;
+        if jero_kernels_rvv::try_parallel_for_m5(m, |row_m| {
+            let out_base = row_m * ffn_dim;
+            let in_base = row_m * stride;
+            // SAFETY: Disjoint `[out_base..out_base + ffn_dim]` per row.
+            let out_row =
+                unsafe { core::slice::from_raw_parts_mut((oa as *mut f32).add(out_base), ffn_dim) };
+            run_row(out_row, &fused_gu[in_base..in_base + stride]);
+        }) {
+            return;
+        }
+    }
+    for row_m in 0..m {
+        let out_base = row_m * ffn_dim;
+        let in_base = row_m * stride;
+        run_row(
+            &mut hidden_ffn[out_base..out_base + ffn_dim],
+            &fused_gu[in_base..in_base + stride],
+        );
     }
 }
 

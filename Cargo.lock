@@ -370,7 +370,7 @@ dependencies = [
 [[package]]
 name = "jero-kernels-rvv"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-kernels-rvv.git?branch=main#7a5d72c1c7c868a188e2d86b0b038554513cd518"
+source = "git+https://github.com/LMA1980/jero-kernels-rvv.git?branch=main#f013690a24f9ba8970a41d7830d337b09c38f307"
 dependencies = [
  "jero-core",
  "rayon",
