@@ -9,7 +9,8 @@
 //!     depthwise `conv1d` + `SiLU`, L2-normalized `q`/`k`, `m`-step delta updates over per-virtual-pass
 //!     `[sk, sv, hv]` recurrent state, `SiLU(z)` gating, grouped `RMSNorm` x `ssm_norm`, and `ssm_out`.
 //!   - `'*'`: Full Grouped-Query Attention (GQA) with separate `q`/`k`/`v`/`o` projections, optional
-//!     QK-norm, `NeoX` `RoPE`, and `1 / sqrt(head_dim)` causal scaling.
+//!     QK-norm, `NoPE` (no positional encoding; ordering is carried by `'M'` GDP `conv1d`/state),
+//!     and `1 / sqrt(head_dim)` causal scaling.
 //!   - `'-'`: Two-matrix Squared-ReLU (`relu2`) MLP (`ffn_up -> max(0, x)^2 -> ffn_down`, no `ffn_gate`).
 //! - Sinusoidal loop conditioning (`c_k`), loop-entry `FiLM` and optional input mixing, per-layer
 //!   (`p >= n_input`) `FiLM` + optional low-rank adapter + residual branch gate, and adaptive-delta
@@ -53,7 +54,7 @@ pub const DORY2_DEFAULT_VOCAB_SIZE: usize = 131_072;
 /// Default `RMSNorm` epsilon for `Dory2.0`.
 pub const DORY2_DEFAULT_RMS_EPS: f32 = 1.0e-5;
 
-/// Default `RoPE` base frequency for full-attention `'*'` sub-layers in `Dory2.0`.
+/// Retained for downstream config compatibility (`'*'` layers in `Dory2.0` use `NoPE` without `RoPE`).
 pub const DORY2_DEFAULT_ROPE_THETA: f32 = 10_000.0;
 
 /// L2 normalization epsilon applied to GDP query and key head vectors.
@@ -448,7 +449,7 @@ pub struct Dory2Recipe {
     pub vocab_size: usize,
     /// `RMSNorm` epsilon (`dory2.attention.layer_norm_rms_epsilon`, default `1e-5`).
     pub rms_norm_eps: f32,
-    /// `NeoX` `RoPE` base frequency for `'*'` layers (`dory2.rope.freq_base`, default `10_000.0`).
+    /// Retained for downstream compatibility (`'*'` layers in `Dory2.0` use `NoPE` without `RoPE`).
     pub rope_theta: f32,
     /// Attention KV sharing mode across recurrent loops (`per_loop` or `last_loop`).
     pub kv_cache_mode: DoryKvCacheMode,
@@ -2176,7 +2177,6 @@ struct Dory2ModelCache {
     state_update: LinearWithBias,
     state_alpha: AlignedF32Vec,
     layers: Vec<Dory2LayerCache>,
-    rope_inv_freq: Vec<f32>,
     cond_cache: Arc<Mutex<LoopCondCacheVec>>,
 }
 
@@ -2967,20 +2967,6 @@ fn build_dory2_cache(
         });
     }
 
-    let head_dim = recipe.head_dim as usize;
-    let half_head = head_dim / 2;
-    let mut rope_inv_freq = Vec::with_capacity(half_head);
-    #[expect(clippy::cast_precision_loss, reason = "head_dim fits cleanly in f32")]
-    let head_dim_f = head_dim as f32;
-    for i in 0..half_head {
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "i < head_dim fits cleanly in f32"
-        )]
-        let exp = (2 * i) as f32 / head_dim_f;
-        rope_inv_freq.push(1.0_f32 / recipe.rope_theta.powf(exp));
-    }
-
     Ok(Dory2ModelCache {
         token_embd_name,
         token_embd_nvfp4_scale,
@@ -2996,7 +2982,6 @@ fn build_dory2_cache(
         state_update,
         state_alpha,
         layers,
-        rope_inv_freq,
         cond_cache: Arc::new(Mutex::new(Vec::new())),
     })
 }
@@ -3165,57 +3150,6 @@ fn project_siblings_m1_dory2(
         }
     }
     Ok(())
-}
-
-fn apply_neox_rope_cached(
-    q: &mut [f32],
-    k: &mut [f32],
-    num_heads: usize,
-    num_kv_heads: usize,
-    head_dim: usize,
-    pos: usize,
-    inv_freq: &[f32],
-) {
-    let half = head_dim / 2;
-    if half == 0 {
-        return;
-    }
-    #[expect(clippy::cast_precision_loss, reason = "position fits in f32")]
-    let pos_f = pos as f32;
-    let mut cos_stack = [0.0_f32; 128];
-    let mut sin_stack = [0.0_f32; 128];
-    let mut cos_heap = Vec::new();
-    let mut sin_heap = Vec::new();
-    let (cos_buf, sin_buf) = if half <= cos_stack.len() {
-        (&mut cos_stack[..half], &mut sin_stack[..half])
-    } else {
-        cos_heap.resize(half, 0.0_f32);
-        sin_heap.resize(half, 0.0_f32);
-        (&mut cos_heap[..half], &mut sin_heap[..half])
-    };
-    for i in 0..half {
-        let (s, c) = (pos_f * inv_freq[i]).sin_cos();
-        sin_buf[i] = s;
-        cos_buf[i] = c;
-    }
-    for h in 0..num_heads {
-        let head = &mut q[h * head_dim..(h + 1) * head_dim];
-        for i in 0..half {
-            let x0 = head[i];
-            let x1 = head[i + half];
-            head[i] = x0 * cos_buf[i] - x1 * sin_buf[i];
-            head[i + half] = x0 * sin_buf[i] + x1 * cos_buf[i];
-        }
-    }
-    for h in 0..num_kv_heads {
-        let head = &mut k[h * head_dim..(h + 1) * head_dim];
-        for i in 0..half {
-            let x0 = head[i];
-            let x1 = head[i + half];
-            head[i] = x0 * cos_buf[i] - x1 * sin_buf[i];
-            head[i + half] = x0 * sin_buf[i] + x1 * cos_buf[i];
-        }
-    }
 }
 
 fn project_cached(
@@ -3602,12 +3536,11 @@ fn run_gdp_mixer(
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "runs causal GQA attention with optional QK-norm and NeoX RoPE against a shared or per-loop KV slot"
+    reason = "runs NoPE causal GQA attention with optional QK-norm against a shared or per-loop KV slot"
 )]
 fn run_gqa_mixer(
     recipe: &Dory2Recipe,
     gqa: &GqaLayerWeights,
-    rope_inv_freq: &[f32],
     cur: &[f32],
     m_tok: usize,
     start_pos: usize,
@@ -3681,18 +3614,6 @@ fn run_gqa_mixer(
     } else {
         k_raw
     };
-
-    for t in 0..m_tok {
-        apply_neox_rope_cached(
-            &mut q_buf[t * q_dim..(t + 1) * q_dim],
-            &mut k_buf[t * kv_dim..(t + 1) * kv_dim],
-            num_heads,
-            num_kv_heads,
-            head_dim,
-            start_pos + t,
-            rope_inv_freq,
-        );
-    }
 
     {
         let (k_plane_mut, v_plane_mut) = kv_view.layer_kv_mut(kv_slot)?;
@@ -3811,7 +3732,6 @@ fn run_relu2_mlp(
 fn run_layer(
     recipe: &Dory2Recipe,
     layer: &Dory2LayerCache,
-    rope_inv_freq: &[f32],
     input: &mut [f32],
     m_tok: usize,
     start_pos: usize,
@@ -3903,7 +3823,6 @@ fn run_layer(
             run_gqa_mixer(
                 recipe,
                 gqa,
-                rope_inv_freq,
                 cur_ref,
                 m_tok,
                 start_pos,
@@ -4107,7 +4026,6 @@ impl Dory2Recipe {
             run_layer(
                 self,
                 &cache.layers[p],
-                &cache.rope_inv_freq,
                 &mut state_vec[..total],
                 m_tok,
                 start_pos,
@@ -4169,7 +4087,6 @@ impl Dory2Recipe {
                 run_layer(
                     self,
                     &cache.layers[p],
-                    &cache.rope_inv_freq,
                     &mut loop_cur_vec[..total],
                     m_tok,
                     start_pos,
@@ -4213,7 +4130,6 @@ impl Dory2Recipe {
             run_layer(
                 self,
                 &cache.layers[p],
-                &cache.rope_inv_freq,
                 &mut state_vec[..total],
                 m_tok,
                 start_pos,
@@ -6020,6 +5936,37 @@ mod tests {
                 (a - b).abs() < 1.0e-4,
                 "inline GDP state mismatch after reset: {a} vs {b}"
             );
+        }
+    }
+
+    #[test]
+    fn test_dory2_full_attention_nope_position_invariant_keys() {
+        let recipe = compact_recipe("*", 0, 1, 0, 1);
+        let w = OwnedDory2Weights::build_for_recipe(&recipe, false, false);
+        let cache = recipe.build_physical_cache(&w).unwrap();
+        let cached = recipe.with_physical_cache(cache);
+        let n_ctx = 4;
+        let kv_dim = (cached.num_kv_heads * cached.head_dim) as usize;
+        let state_len = cached.total_state_f32_len(n_ctx).unwrap();
+
+        let mut logits = vec![0.0_f32; cached.vocab_size];
+        let mut state = vec![0.0_f32; state_len];
+        let mut ctx = ExecutionContext::new(&[1, 1, 1, 1], n_ctx, &mut logits, &mut state).unwrap();
+        cached.prefill_step(&mut ctx, &w).unwrap();
+
+        let geom = cached.kv_geometry(n_ctx).unwrap();
+        let kv_view =
+            KvCacheView::new(&mut state[..geom.required_f32_len().unwrap()], geom).unwrap();
+        let (k_plane, _) = kv_view.layer_kv(0).unwrap();
+        let k0 = &k_plane[..kv_dim];
+        for pos in 1..4 {
+            let kp = &k_plane[pos * kv_dim..(pos + 1) * kv_dim];
+            for (d, (&a, &b)) in k0.iter().zip(kp).enumerate() {
+                assert!(
+                    (a - b).abs() < 1.0e-5,
+                    "NoPE key drifted across positions: pos=0 vs pos={pos}, dim={d}: {a} vs {b}"
+                );
+            }
         }
     }
 }
