@@ -29,13 +29,18 @@ use jero_core::{
     ModelMetadata, ModelWeights, QuantType, SafeTensorsFile, TensorView,
 };
 #[cfg(feature = "with-kernels")]
-use jero_kernels_rvv::{AttentionMaskConfig, PreQuantizedInput, gqa_causal_attention_prefill_f32};
+use jero_kernels_rvv::{
+    AttentionMaskConfig, BaselineKernel, PreQuantizedInput, VectorKernel,
+    gqa_causal_attention_prefill_f32,
+};
+#[cfg(all(feature = "with-kernels", not(miri)))]
+use jero_kernels_rvv::{
+    gemv_prequant_group_q8_0, gemv_prequant_group_q8k, quantize_row_q8_0, quantize_row_q8_k,
+};
 
 use crate::physical_cache::{AlignedF32Vec, DoryBatchAct, DoryCachedWeight};
 use crate::quant;
-use crate::recipe::{
-    DoryKvCacheMode, DoryRecipe, apply_neox_rope, f16_bits_to_f32_finite, l2_normalize_in_place,
-};
+use crate::recipe::{DoryKvCacheMode, DoryRecipe, f16_bits_to_f32_finite, l2_normalize_in_place};
 
 /// Canonical 52-layer sub-layer pattern for `NVIDIA-Nemotron-Labs-Dory2.0-4B`
 /// (`14` input + `24` recurrent + `14` output).
@@ -342,6 +347,68 @@ impl Dory2RecurrentState {
     }
 }
 
+enum GdpStateRef<'a> {
+    Inline {
+        conv: &'a mut [f32],
+        ssm: &'a mut [f32],
+        conv_elems: usize,
+        state_elems: usize,
+    },
+    Owned(&'a mut Dory2RecurrentState),
+}
+
+impl GdpStateRef<'_> {
+    fn slot_pair_mut(&mut self, slot: usize) -> Result<(&mut [f32], &mut [f32]), K3Error> {
+        match self {
+            Self::Owned(st) => st.slot_pair_mut(slot),
+            Self::Inline {
+                conv,
+                ssm,
+                conv_elems,
+                state_elems,
+            } => {
+                let cs =
+                    slot.checked_mul(*conv_elems)
+                        .ok_or_else(|| K3Error::CapabilityMismatch {
+                            architecture: "dory2".to_owned(),
+                            reason: format!("GDP conv slot {slot} offset overflow"),
+                        })?;
+                let ce =
+                    cs.checked_add(*conv_elems)
+                        .ok_or_else(|| K3Error::CapabilityMismatch {
+                            architecture: "dory2".to_owned(),
+                            reason: format!("GDP conv slot {slot} end overflow"),
+                        })?;
+                let ss =
+                    slot.checked_mul(*state_elems)
+                        .ok_or_else(|| K3Error::CapabilityMismatch {
+                            architecture: "dory2".to_owned(),
+                            reason: format!("GDP state slot {slot} offset overflow"),
+                        })?;
+                let se =
+                    ss.checked_add(*state_elems)
+                        .ok_or_else(|| K3Error::CapabilityMismatch {
+                            architecture: "dory2".to_owned(),
+                            reason: format!("GDP state slot {slot} end overflow"),
+                        })?;
+                let c = conv
+                    .get_mut(cs..ce)
+                    .ok_or_else(|| K3Error::CapabilityMismatch {
+                        architecture: "dory2".to_owned(),
+                        reason: format!("GDP conv slot {slot} out of bounds"),
+                    })?;
+                let s = ssm
+                    .get_mut(ss..se)
+                    .ok_or_else(|| K3Error::CapabilityMismatch {
+                        architecture: "dory2".to_owned(),
+                        reason: format!("GDP state slot {slot} out of bounds"),
+                    })?;
+                Ok((c, s))
+            }
+        }
+    }
+}
+
 /// Shared load-time physical weight and decoded 1D norm/bias cache for [`Dory2Recipe`].
 #[derive(Debug, Clone)]
 pub struct Dory2PhysicalCache {
@@ -620,7 +687,8 @@ impl Dory2Recipe {
         } else if let Some(embd) = metadata
             .find_tensor("token_embd.weight")
             .or_else(|| metadata.find_tensor("model.embed_tokens.weight"))
-            && embd.shape().len() == 2
+            && embd.shape().len() >= 2
+            && embd.shape()[2..].iter().all(|&d| d == 1)
         {
             let hidden = recipe.hidden_dim as usize;
             let (d0, d1) = (embd.shape()[0], embd.shape()[1]);
@@ -998,7 +1066,8 @@ impl Dory2Recipe {
             .metadata()
             .find_tensor("model.embed_tokens.weight")
             .or_else(|| sf.metadata().find_tensor("token_embd.weight"))
-            && embd.shape().len() == 2
+            && embd.shape().len() >= 2
+            && embd.shape()[2..].iter().all(|&d| d == 1)
         {
             let hidden = recipe.hidden_dim as usize;
             let (d0, d1) = (embd.shape()[0], embd.shape()[1]);
@@ -1922,12 +1991,31 @@ pub fn apply_adaptive_delta_state_update(
 pub fn rmsnorm_rows(out: &mut [f32], inp: &[f32], weight: &[f32], m: usize, dim: usize, eps: f32) {
     #[expect(clippy::cast_precision_loss, reason = "dim fits cleanly in f32")]
     let dim_f = dim as f32;
+    #[cfg(feature = "with-kernels")]
+    let kernel = BaselineKernel::new();
     for t in 0..m {
         let src = &inp[t * dim..(t + 1) * dim];
         let dst = &mut out[t * dim..(t + 1) * dim];
+        #[cfg(feature = "with-kernels")]
+        let sq = kernel.dot_product_f32(src, src);
+        #[cfg(not(feature = "with-kernels"))]
         let sq: f32 = src.iter().map(|&v| v * v).sum();
         let inv = 1.0_f32 / (sq / dim_f + eps).sqrt();
-        for ((d, &x), &w) in dst.iter_mut().zip(src).zip(weight) {
+        let mut d_chunks = dst.chunks_exact_mut(4);
+        let mut s_chunks = src.chunks_exact(4);
+        let mut w_chunks = weight.chunks_exact(4);
+        for ((dc, sc), wc) in (&mut d_chunks).zip(&mut s_chunks).zip(&mut w_chunks) {
+            dc[0] = sc[0] * inv * wc[0];
+            dc[1] = sc[1] * inv * wc[1];
+            dc[2] = sc[2] * inv * wc[2];
+            dc[3] = sc[3] * inv * wc[3];
+        }
+        for ((d, &x), &w) in d_chunks
+            .into_remainder()
+            .iter_mut()
+            .zip(s_chunks.remainder())
+            .zip(w_chunks.remainder())
+        {
             *d = x * inv * w;
         }
     }
@@ -1947,6 +2035,8 @@ pub fn grouped_rmsnorm_rows(
     let total = n_groups * group_dim;
     #[expect(clippy::cast_precision_loss, reason = "group_dim fits cleanly in f32")]
     let group_f = group_dim as f32;
+    #[cfg(feature = "with-kernels")]
+    let kernel = BaselineKernel::new();
     for t in 0..m {
         let row_in = &inp[t * total..(t + 1) * total];
         let row_out = &mut out[t * total..(t + 1) * total];
@@ -1954,12 +2044,25 @@ pub fn grouped_rmsnorm_rows(
             let start = g * group_dim;
             let end = start + group_dim;
             let src = &row_in[start..end];
+            #[cfg(feature = "with-kernels")]
+            let sq = kernel.dot_product_f32(src, src);
+            #[cfg(not(feature = "with-kernels"))]
             let sq: f32 = src.iter().map(|&v| v * v).sum();
             let inv = 1.0_f32 / (sq / group_f + eps).sqrt();
-            for ((d, &x), &w) in row_out[start..end]
+            let mut d_chunks = row_out[start..end].chunks_exact_mut(4);
+            let mut s_chunks = src.chunks_exact(4);
+            let mut w_chunks = weight[start..end].chunks_exact(4);
+            for ((dc, sc), wc) in (&mut d_chunks).zip(&mut s_chunks).zip(&mut w_chunks) {
+                dc[0] = sc[0] * inv * wc[0];
+                dc[1] = sc[1] * inv * wc[1];
+                dc[2] = sc[2] * inv * wc[2];
+                dc[3] = sc[3] * inv * wc[3];
+            }
+            for ((d, &x), &w) in d_chunks
+                .into_remainder()
                 .iter_mut()
-                .zip(src)
-                .zip(&weight[start..end])
+                .zip(s_chunks.remainder())
+                .zip(w_chunks.remainder())
             {
                 *d = x * inv * w;
             }
@@ -2034,6 +2137,30 @@ struct Dory2LayerCache {
 }
 
 #[derive(Debug, Clone)]
+struct PrecomputedLayerCond {
+    one_plus_gamma: Vec<f32>,
+    beta: Vec<f32>,
+    one_plus_gate: Vec<f32>,
+    adapter_gate: Option<Vec<f32>>,
+}
+
+#[derive(Debug, Clone)]
+struct PrecomputedLoopStep {
+    entry_one_plus_gamma: Vec<f32>,
+    entry_beta: Vec<f32>,
+    entry_mix: Option<Vec<f32>>,
+    exit_gate: Vec<f32>,
+    layers: Vec<Option<PrecomputedLayerCond>>,
+}
+
+#[derive(Debug, Clone)]
+struct PrecomputedLoopCond {
+    steps: Vec<PrecomputedLoopStep>,
+}
+
+type LoopCondCacheVec = Vec<((u32, u32), Arc<PrecomputedLoopCond>)>;
+
+#[derive(Debug, Clone)]
 struct Dory2ModelCache {
     token_embd_name: String,
     token_embd_nvfp4_scale: f32,
@@ -2049,6 +2176,8 @@ struct Dory2ModelCache {
     state_update: LinearWithBias,
     state_alpha: AlignedF32Vec,
     layers: Vec<Dory2LayerCache>,
+    rope_inv_freq: Vec<f32>,
+    cond_cache: Arc<Mutex<LoopCondCacheVec>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2290,7 +2419,10 @@ fn load_conv1d_weights(
     d_conv: usize,
     conv_dim: usize,
 ) -> Result<Vec<f32>, K3Error> {
-    let shape = view.shape();
+    let mut shape = view.shape();
+    while shape.len() > 2 && shape.last() == Some(&1) {
+        shape = &shape[..shape.len() - 1];
+    }
     let valid_shape = match shape {
         [d0, d1] => (*d0 == d_conv && *d1 == conv_dim) || (*d0 == conv_dim && *d1 == d_conv),
         [d0, d1, d2] => *d0 == conv_dim && *d1 == 1 && *d2 == d_conv,
@@ -2835,6 +2967,20 @@ fn build_dory2_cache(
         });
     }
 
+    let head_dim = recipe.head_dim as usize;
+    let half_head = head_dim / 2;
+    let mut rope_inv_freq = Vec::with_capacity(half_head);
+    #[expect(clippy::cast_precision_loss, reason = "head_dim fits cleanly in f32")]
+    let head_dim_f = head_dim as f32;
+    for i in 0..half_head {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "i < head_dim fits cleanly in f32"
+        )]
+        let exp = (2 * i) as f32 / head_dim_f;
+        rope_inv_freq.push(1.0_f32 / recipe.rope_theta.powf(exp));
+    }
+
     Ok(Dory2ModelCache {
         token_embd_name,
         token_embd_nvfp4_scale,
@@ -2850,6 +2996,8 @@ fn build_dory2_cache(
         state_update,
         state_alpha,
         layers,
+        rope_inv_freq,
+        cond_cache: Arc::new(Mutex::new(Vec::new())),
     })
 }
 
@@ -2862,6 +3010,212 @@ struct ProjScratch {
     batch_act: DoryBatchAct,
     #[cfg(feature = "with-kernels")]
     prequant: PreQuantizedInput,
+}
+
+#[derive(Default)]
+struct Dory2Scratch {
+    proj: ProjScratch,
+    normed_in: Vec<f32>,
+    sub_out: Vec<f32>,
+    ad_buf: Vec<f32>,
+    ad_out: Vec<f32>,
+    // GDP mixer scratch
+    q_proj: Vec<f32>,
+    k_proj: Vec<f32>,
+    v_proj: Vec<f32>,
+    z_proj: Vec<f32>,
+    a_proj: Vec<f32>,
+    b_proj: Vec<f32>,
+    mixed_t: Vec<f32>,
+    conv_t: Vec<f32>,
+    out_raw: Vec<f32>,
+    gdp_normed: Vec<f32>,
+    // GQA mixer scratch
+    gqa_q: Vec<f32>,
+    gqa_k: Vec<f32>,
+    gqa_v: Vec<f32>,
+    gqa_q_normed: Vec<f32>,
+    gqa_k_normed: Vec<f32>,
+    attn_heads_out: Vec<f32>,
+    scores_scratch: Vec<f32>,
+    // MLP scratch
+    mlp_up: Vec<f32>,
+    // Loop / output scratch
+    input_h: Vec<f32>,
+    state: Vec<f32>,
+    loop_input: Vec<f32>,
+    loop_cur: Vec<f32>,
+    entry_normed: Vec<f32>,
+    update_logits: Vec<f32>,
+    last_normed: Vec<f32>,
+    #[cfg(all(feature = "with-kernels", not(miri)))]
+    q8k_buf: Vec<jero_kernels_rvv::quant_q8::BlockQ8K>,
+    #[cfg(all(feature = "with-kernels", not(miri)))]
+    q8_0_buf: Vec<jero_kernels_rvv::quant_q8::BlockQ8_0>,
+}
+
+fn ensure_len(buf: &mut Vec<f32>, need: usize) {
+    if buf.len() < need {
+        buf.resize(need, 0.0_f32);
+    }
+}
+
+#[cfg(all(feature = "with-kernels", not(miri)))]
+fn project_siblings_m1_dory2(
+    inp: &[f32],
+    pairs: &mut [(&mut [f32], &DoryCachedWeight)],
+    q8k_buf: &mut Vec<jero_kernels_rvv::quant_q8::BlockQ8K>,
+    q8_0_buf: &mut Vec<jero_kernels_rvv::quant_q8::BlockQ8_0>,
+) -> Result<(), K3Error> {
+    let k = inp.len();
+    let mut q8k_indices = [0_usize; 8];
+    let mut q8k_len = 0_usize;
+    let mut q8_0_indices = [0_usize; 8];
+    let mut q8_0_len = 0_usize;
+    let mut handled = [false; 8];
+
+    if pairs.len() <= 8 {
+        for (i, (_, w)) in pairs.iter().enumerate() {
+            if w.is_raw_iq() {
+                let q = w.quant();
+                if matches!(q, QuantType::Q4_K_M | QuantType::Q5_K | QuantType::Q6_K)
+                    && k % 256 == 0
+                {
+                    q8k_indices[q8k_len] = i;
+                    q8k_len += 1;
+                    handled[i] = true;
+                } else if q == QuantType::Q8_0 && k % 32 == 0 {
+                    q8_0_indices[q8_0_len] = i;
+                    q8_0_len += 1;
+                    handled[i] = true;
+                }
+            }
+        }
+    }
+
+    if q8k_len >= 2 {
+        let n_blk = k / 256;
+        if q8k_buf.len() < n_blk {
+            q8k_buf.resize(n_blk, jero_kernels_rvv::quant_q8::BlockQ8K::ZERO);
+        }
+        quantize_row_q8_k(inp, &mut q8k_buf[..n_blk])?;
+        let mut start = 0_usize;
+        while start < q8k_len {
+            let chunk_end = (start + 4).min(q8k_len);
+            let mut specs: Vec<(&mut [f32], &[u8], usize, QuantType)> =
+                Vec::with_capacity(chunk_end - start);
+            // SAFETY: Indices in `q8k_indices[start..chunk_end]` are distinct and `< pairs.len()`.
+            for &idx in &q8k_indices[start..chunk_end] {
+                let (out_ptr, out_len, w_ptr) = {
+                    let (out, w) = &mut pairs[idx];
+                    (
+                        out.as_mut_ptr(),
+                        out.len(),
+                        core::ptr::from_ref::<DoryCachedWeight>(*w),
+                    )
+                };
+                // SAFETY: Distinct indices guarantee non-aliasing mutable `out` slices; `w` is immutable.
+                let (out_slice, w_ref) =
+                    unsafe { (core::slice::from_raw_parts_mut(out_ptr, out_len), &*w_ptr) };
+                let raw_mat = w_ref.as_raw_matrix();
+                specs.push((out_slice, raw_mat.raw, raw_mat.total_rows, raw_mat.quant));
+            }
+            gemv_prequant_group_q8k(&mut specs, &q8k_buf[..n_blk])?;
+            start = chunk_end;
+        }
+    } else if q8k_len == 1 {
+        handled[q8k_indices[0]] = false;
+    }
+
+    if q8_0_len >= 2 {
+        let n_blk = k / 32;
+        if q8_0_buf.len() < n_blk {
+            q8_0_buf.resize(n_blk, jero_kernels_rvv::quant_q8::BlockQ8_0::ZERO);
+        }
+        quantize_row_q8_0(inp, &mut q8_0_buf[..n_blk])?;
+        let mut start = 0_usize;
+        while start < q8_0_len {
+            let chunk_end = (start + 4).min(q8_0_len);
+            let mut specs: Vec<(&mut [f32], &[u8], usize)> = Vec::with_capacity(chunk_end - start);
+            for &idx in &q8_0_indices[start..chunk_end] {
+                let (out_ptr, out_len, w_ptr) = {
+                    let (out, w) = &mut pairs[idx];
+                    (
+                        out.as_mut_ptr(),
+                        out.len(),
+                        core::ptr::from_ref::<DoryCachedWeight>(*w),
+                    )
+                };
+                // SAFETY: Distinct indices guarantee non-aliasing mutable `out` slices; `w` is immutable.
+                let (out_slice, w_ref) =
+                    unsafe { (core::slice::from_raw_parts_mut(out_ptr, out_len), &*w_ptr) };
+                let raw_mat = w_ref.as_raw_matrix();
+                specs.push((out_slice, raw_mat.raw, raw_mat.total_rows));
+            }
+            gemv_prequant_group_q8_0(&mut specs, QuantType::Q8_0, &q8_0_buf[..n_blk])?;
+            start = chunk_end;
+        }
+    } else if q8_0_len == 1 {
+        handled[q8_0_indices[0]] = false;
+    }
+
+    for (i, (out, w)) in pairs.iter_mut().enumerate() {
+        if i >= 8 || !handled[i] {
+            w.project_f32(out, inp)?;
+        }
+    }
+    Ok(())
+}
+
+fn apply_neox_rope_cached(
+    q: &mut [f32],
+    k: &mut [f32],
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    pos: usize,
+    inv_freq: &[f32],
+) {
+    let half = head_dim / 2;
+    if half == 0 {
+        return;
+    }
+    #[expect(clippy::cast_precision_loss, reason = "position fits in f32")]
+    let pos_f = pos as f32;
+    let mut cos_stack = [0.0_f32; 128];
+    let mut sin_stack = [0.0_f32; 128];
+    let mut cos_heap = Vec::new();
+    let mut sin_heap = Vec::new();
+    let (cos_buf, sin_buf) = if half <= cos_stack.len() {
+        (&mut cos_stack[..half], &mut sin_stack[..half])
+    } else {
+        cos_heap.resize(half, 0.0_f32);
+        sin_heap.resize(half, 0.0_f32);
+        (&mut cos_heap[..half], &mut sin_heap[..half])
+    };
+    for i in 0..half {
+        let (s, c) = (pos_f * inv_freq[i]).sin_cos();
+        sin_buf[i] = s;
+        cos_buf[i] = c;
+    }
+    for h in 0..num_heads {
+        let head = &mut q[h * head_dim..(h + 1) * head_dim];
+        for i in 0..half {
+            let x0 = head[i];
+            let x1 = head[i + half];
+            head[i] = x0 * cos_buf[i] - x1 * sin_buf[i];
+            head[i + half] = x0 * sin_buf[i] + x1 * cos_buf[i];
+        }
+    }
+    for h in 0..num_kv_heads {
+        let head = &mut k[h * head_dim..(h + 1) * head_dim];
+        for i in 0..half {
+            let x0 = head[i];
+            let x1 = head[i + half];
+            head[i] = x0 * cos_buf[i] - x1 * sin_buf[i];
+            head[i + half] = x0 * sin_buf[i] + x1 * cos_buf[i];
+        }
+    }
 }
 
 fn project_cached(
@@ -2898,7 +3252,19 @@ fn eval_linear_with_bias(
 ) -> Result<Vec<f32>, K3Error> {
     let out_dim = layer.weight.rows();
     let mut out = vec![0.0_f32; m * out_dim];
-    project_cached(&layer.weight, &mut out, inp, m, proj, false)?;
+    eval_linear_with_bias_into(layer, &mut out, inp, m, proj)?;
+    Ok(out)
+}
+
+fn eval_linear_with_bias_into(
+    layer: &LinearWithBias,
+    out: &mut [f32],
+    inp: &[f32],
+    m: usize,
+    proj: &mut ProjScratch,
+) -> Result<(), K3Error> {
+    let out_dim = layer.weight.rows();
+    project_cached(&layer.weight, out, inp, m, proj, false)?;
     let bias = layer.bias.as_slice();
     for t in 0..m {
         let row = &mut out[t * out_dim..(t + 1) * out_dim];
@@ -2906,21 +3272,32 @@ fn eval_linear_with_bias(
             *dst += b;
         }
     }
-    Ok(out)
+    Ok(())
 }
 
-fn compute_loop_conditions(
+fn get_or_build_loop_conds(
     recipe: &Dory2Recipe,
     cache: &Dory2ModelCache,
     proj: &mut ProjScratch,
-) -> Result<Vec<Vec<f32>>, K3Error> {
+) -> Result<Arc<PrecomputedLoopCond>, K3Error> {
+    let key = (recipe.n_loops, recipe.loop_cond_max_loops);
+    {
+        let guard = cache
+            .cond_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, found)) = guard.iter().find(|(k, _)| *k == key) {
+            return Ok(Arc::clone(found));
+        }
+    }
+
     let n_cond = recipe.loop_cond_hidden_size as usize;
     let clamped_loops = recipe.n_loops.min(recipe.loop_cond_max_loops);
     #[expect(clippy::cast_precision_loss, reason = "loop counts are bounded <= 4")]
     let budget = (clamped_loops as f32) / (recipe.loop_cond_max_loops as f32);
     let budget_emb = sinusoidal_loop_embedding(budget, n_cond)?;
 
-    let mut conditions = Vec::with_capacity(recipe.n_loops as usize);
+    let mut steps = Vec::with_capacity(recipe.n_loops as usize);
     let mut raw = vec![0.0_f32; 2 * n_cond];
     for k in 0..recipe.n_loops {
         #[expect(clippy::cast_precision_loss, reason = "loop counts are bounded <= 4")]
@@ -2933,12 +3310,72 @@ fn compute_loop_conditions(
             *v = silu_f32(*v);
         }
         let c_k = eval_linear_with_bias(&cache.cond_down, &h, 1, proj)?;
-        conditions.push(c_k);
+
+        let (entry_one_plus_gamma, entry_beta, entry_mix) = if k > 0 {
+            let mut eg = eval_linear_with_bias(&cache.entry_gamma, &c_k, 1, proj)?;
+            for v in &mut eg {
+                *v += 1.0_f32;
+            }
+            let eb = eval_linear_with_bias(&cache.entry_beta, &c_k, 1, proj)?;
+            let em = match cache.input_mix {
+                Some(ref mix_lin) => Some(eval_linear_with_bias(mix_lin, &c_k, 1, proj)?),
+                None => None,
+            };
+            (eg, eb, em)
+        } else {
+            (Vec::new(), Vec::new(), None)
+        };
+        let exit_gate = eval_linear_with_bias(&cache.exit_gate, &c_k, 1, proj)?;
+
+        let mut layers = Vec::with_capacity(cache.layers.len());
+        for layer in &cache.layers {
+            if let Some(ref lc) = layer.loop_cond {
+                let mut one_plus_gamma = eval_linear_with_bias(&lc.gamma, &c_k, 1, proj)?;
+                for v in &mut one_plus_gamma {
+                    *v += 1.0_f32;
+                }
+                let beta = eval_linear_with_bias(&lc.beta, &c_k, 1, proj)?;
+                let mut one_plus_gate = eval_linear_with_bias(&lc.gate, &c_k, 1, proj)?;
+                for g in &mut one_plus_gate {
+                    *g += 1.0_f32;
+                }
+                let adapter_gate = match lc.adapter_gate {
+                    Some(ref lin) => Some(eval_linear_with_bias(lin, &c_k, 1, proj)?),
+                    None => None,
+                };
+                layers.push(Some(PrecomputedLayerCond {
+                    one_plus_gamma,
+                    beta,
+                    one_plus_gate,
+                    adapter_gate,
+                }));
+            } else {
+                layers.push(None);
+            }
+        }
+
+        steps.push(PrecomputedLoopStep {
+            entry_one_plus_gamma,
+            entry_beta,
+            entry_mix,
+            exit_gate,
+            layers,
+        });
     }
-    Ok(conditions)
+
+    let built = Arc::new(PrecomputedLoopCond { steps });
+    let mut guard = cache
+        .cond_cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if !guard.iter().any(|(k, _)| *k == key) {
+        guard.push((key, Arc::clone(&built)));
+    }
+    Ok(built)
 }
 
 #[expect(
+    clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "runs rectangular multi-Householder GDP over [m_tok, n_embd] updating per-virtual-layer state"
 )]
@@ -2949,8 +3386,9 @@ fn run_gdp_mixer(
     m_tok: usize,
     conv_hist: &mut [f32],
     ssm_state: &mut [f32],
-    proj: &mut ProjScratch,
-) -> Result<Vec<f32>, K3Error> {
+    out_buf: &mut [f32],
+    scratch: &mut Dory2Scratch,
+) -> Result<(), K3Error> {
     let hv = recipe.ssm_dt_rank as usize;
     let hk = recipe.ssm_n_group as usize;
     let sk = recipe.ssm_d_state as usize;
@@ -2965,30 +3403,64 @@ fn run_gdp_mixer(
     #[expect(clippy::cast_precision_loss, reason = "sk fits cleanly in f32")]
     let q_scale = 1.0_f32 / (sk as f32).sqrt();
 
-    let mut q_proj = vec![0.0_f32; m_tok * kd];
-    let mut k_proj = vec![0.0_f32; m_tok * m_hh * kd];
-    let mut v_proj = vec![0.0_f32; m_tok * m_hh * vd];
-    let mut z_proj = vec![0.0_f32; m_tok * vd];
-    let mut a_proj = vec![0.0_f32; m_tok * hv];
-    let mut b_proj = vec![0.0_f32; m_tok * m_hh * hv];
+    ensure_len(&mut scratch.q_proj, m_tok * kd);
+    ensure_len(&mut scratch.k_proj, m_tok * m_hh * kd);
+    ensure_len(&mut scratch.v_proj, m_tok * m_hh * vd);
+    ensure_len(&mut scratch.z_proj, m_tok * vd);
+    ensure_len(&mut scratch.a_proj, m_tok * hv);
+    ensure_len(&mut scratch.b_proj, m_tok * m_hh * hv);
+    ensure_len(&mut scratch.mixed_t, cd);
+    ensure_len(&mut scratch.conv_t, cd);
+    ensure_len(&mut scratch.out_raw, m_tok * vd);
+    ensure_len(&mut scratch.gdp_normed, m_tok * vd);
 
-    // Quantize cur once and reuse across all six GDP input projections.
-    project_cached(&gdp.wq, &mut q_proj, cur, m_tok, proj, false)?;
-    project_cached(&gdp.wk, &mut k_proj, cur, m_tok, proj, true)?;
-    project_cached(&gdp.wv, &mut v_proj, cur, m_tok, proj, true)?;
-    project_cached(&gdp.wgate, &mut z_proj, cur, m_tok, proj, true)?;
-    project_cached(&gdp.ssm_alpha, &mut a_proj, cur, m_tok, proj, true)?;
-    project_cached(&gdp.ssm_beta, &mut b_proj, cur, m_tok, proj, true)?;
+    let q_proj = &mut scratch.q_proj[..m_tok * kd];
+    let k_proj = &mut scratch.k_proj[..m_tok * m_hh * kd];
+    let v_proj = &mut scratch.v_proj[..m_tok * m_hh * vd];
+    let z_proj = &mut scratch.z_proj[..m_tok * vd];
+    let a_proj = &mut scratch.a_proj[..m_tok * hv];
+    let b_proj = &mut scratch.b_proj[..m_tok * m_hh * hv];
 
-    let mut mixed_t = vec![0.0_f32; cd];
-    let mut conv_t = vec![0.0_f32; cd];
-    let mut out_raw = vec![0.0_f32; m_tok * vd];
-    let mut kv_mem = vec![0.0_f32; sv];
+    #[cfg(all(feature = "with-kernels", not(miri)))]
+    if m_tok == 1 {
+        project_siblings_m1_dory2(
+            cur,
+            &mut [
+                (q_proj, &gdp.wq),
+                (k_proj, &gdp.wk),
+                (v_proj, &gdp.wv),
+                (z_proj, &gdp.wgate),
+                (a_proj, &gdp.ssm_alpha),
+                (b_proj, &gdp.ssm_beta),
+            ],
+            &mut scratch.q8k_buf,
+            &mut scratch.q8_0_buf,
+        )?;
+    } else {
+        project_cached(&gdp.wq, q_proj, cur, m_tok, &mut scratch.proj, false)?;
+        project_cached(&gdp.wk, k_proj, cur, m_tok, &mut scratch.proj, true)?;
+        project_cached(&gdp.wv, v_proj, cur, m_tok, &mut scratch.proj, true)?;
+        project_cached(&gdp.wgate, z_proj, cur, m_tok, &mut scratch.proj, true)?;
+        project_cached(&gdp.ssm_alpha, a_proj, cur, m_tok, &mut scratch.proj, true)?;
+        project_cached(&gdp.ssm_beta, b_proj, cur, m_tok, &mut scratch.proj, true)?;
+    }
+    #[cfg(any(not(feature = "with-kernels"), miri))]
+    {
+        project_cached(&gdp.wq, q_proj, cur, m_tok, &mut scratch.proj, false)?;
+        project_cached(&gdp.wk, k_proj, cur, m_tok, &mut scratch.proj, true)?;
+        project_cached(&gdp.wv, v_proj, cur, m_tok, &mut scratch.proj, true)?;
+        project_cached(&gdp.wgate, z_proj, cur, m_tok, &mut scratch.proj, true)?;
+        project_cached(&gdp.ssm_alpha, a_proj, cur, m_tok, &mut scratch.proj, true)?;
+        project_cached(&gdp.ssm_beta, b_proj, cur, m_tok, &mut scratch.proj, true)?;
+    }
+
+    let mixed_t = &mut scratch.mixed_t[..cd];
+    let conv_t = &mut scratch.conv_t[..cd];
+    let out_raw = &mut scratch.out_raw[..m_tok * vd];
     let ssm_a = gdp.ssm_a.as_slice();
     let ssm_dt_bias = gdp.ssm_dt_bias.as_slice();
 
     for t in 0..m_tok {
-        // Concatenate [v, k, q] for token t into channel width cd.
         let v_src = &v_proj[t * m_hh * vd..(t + 1) * m_hh * vd];
         let k_src = &k_proj[t * m_hh * kd..(t + 1) * m_hh * kd];
         let q_src = &q_proj[t * kd..(t + 1) * kd];
@@ -2996,7 +3468,6 @@ fn run_gdp_mixer(
         mixed_t[m_hh * vd..m_hh * vd + m_hh * kd].copy_from_slice(k_src);
         mixed_t[m_hh * (vd + kd)..].copy_from_slice(q_src);
 
-        // Causal depthwise conv1d + SiLU over ring history [hist_0 .. hist_{d_conv-2}, mixed_t].
         for ch in 0..cd {
             let w_base = ch * d_conv;
             let mut acc = 0.0_f32;
@@ -3009,9 +3480,8 @@ fn run_gdp_mixer(
         if hist_len > 1 {
             conv_hist.copy_within(cd..hist_len * cd, 0);
         }
-        conv_hist[(hist_len - 1) * cd..hist_len * cd].copy_from_slice(&mixed_t);
+        conv_hist[(hist_len - 1) * cd..hist_len * cd].copy_from_slice(mixed_t);
 
-        // Split [v, k, q] and L2-normalize q and each micro-step's k per key head.
         let (v_conv, key_query_conv) = conv_t.split_at_mut(m_hh * vd);
         let (k_conv, q_conv) = key_query_conv.split_at_mut(m_hh * kd);
         for step in 0..m_hh {
@@ -3025,16 +3495,22 @@ fn run_gdp_mixer(
             l2_normalize_in_place(&mut q_conv[off..off + sk], DORY2_L2_EPS);
         }
 
-        // Gates: decay g applied on micro-step 0 (0.0 -> exp(0)=1.0 on micro-steps 1..m).
         let a_row = &a_proj[t * hv..(t + 1) * hv];
         let b_row = &b_proj[t * m_hh * hv..(t + 1) * m_hh * hv];
         let tok_out = &mut out_raw[t * vd..(t + 1) * vd];
 
-        for h_v in 0..hv {
+        let update_head = |h_v: usize, state_h: &mut [f32], dst_h: &mut [f32]| {
             let h_k = h_v / head_repeat;
-            let state_h = &mut ssm_state[h_v * sk * sv..(h_v + 1) * sk * sv];
             let g0 = softplus_f32(a_row[h_v] + ssm_dt_bias[h_v]) * ssm_a[h_v];
             let decay0 = g0.exp();
+            let mut kv_stack = [0.0_f32; 64];
+            let mut kv_heap = Vec::new();
+            let kv_mem = if sv <= kv_stack.len() {
+                &mut kv_stack[..sv]
+            } else {
+                kv_heap.resize(sv, 0.0_f32);
+                &mut kv_heap[..]
+            };
 
             for step in 0..m_hh {
                 if step == 0 {
@@ -3062,9 +3538,7 @@ fn run_gdp_mixer(
                 }
             }
 
-            // Read micro-step m - 1 output using q scaled by 1 / sqrt(sk).
             let q_slice = &q_conv[h_k * sk..(h_k + 1) * sk];
-            let dst_h = &mut tok_out[h_v * sv..(h_v + 1) * sv];
             dst_h.fill(0.0);
             for (ki, &qv) in q_slice.iter().enumerate() {
                 let q_s = qv * q_scale;
@@ -3073,26 +3547,56 @@ fn run_gdp_mixer(
                     *dst += s_val * q_s;
                 }
             }
+        };
+
+        #[cfg(not(miri))]
+        if hv >= 8 && rayon::current_num_threads() > 1 {
+            use rayon::prelude::*;
+            ssm_state
+                .par_chunks_mut(sk * sv)
+                .zip(tok_out.par_chunks_mut(sv))
+                .enumerate()
+                .for_each(|(h_v, (state_h, dst_h))| update_head(h_v, state_h, dst_h));
+        } else {
+            for (h_v, (state_h, dst_h)) in ssm_state
+                .chunks_exact_mut(sk * sv)
+                .zip(tok_out.chunks_exact_mut(sv))
+                .enumerate()
+            {
+                update_head(h_v, state_h, dst_h);
+            }
+        }
+        #[cfg(miri)]
+        for (h_v, (state_h, dst_h)) in ssm_state
+            .chunks_exact_mut(sk * sv)
+            .zip(tok_out.chunks_exact_mut(sv))
+            .enumerate()
+        {
+            update_head(h_v, state_h, dst_h);
         }
     }
 
-    // SiLU(z) gating followed by grouped RMSNorm (hk groups of vd / hk) x ssm_norm.
-    for (o, &z) in out_raw.iter_mut().zip(&z_proj) {
+    for (o, &z) in out_raw.iter_mut().zip(&*z_proj) {
         *o *= silu_f32(z);
     }
-    let mut normed = vec![0.0_f32; m_tok * vd];
+    let normed = &mut scratch.gdp_normed[..m_tok * vd];
     grouped_rmsnorm_rows(
-        &mut normed,
-        &out_raw,
+        normed,
+        out_raw,
         gdp.ssm_norm.as_slice(),
         m_tok,
         hk,
         vd / hk,
         recipe.rms_norm_eps,
     );
-    let mut ssm_out = vec![0.0_f32; m_tok * (recipe.hidden_dim as usize)];
-    project_cached(&gdp.ssm_out, &mut ssm_out, &normed, m_tok, proj, false)?;
-    Ok(ssm_out)
+    project_cached(
+        &gdp.ssm_out,
+        out_buf,
+        normed,
+        m_tok,
+        &mut scratch.proj,
+        false,
+    )
 }
 
 #[expect(
@@ -3103,67 +3607,90 @@ fn run_gdp_mixer(
 fn run_gqa_mixer(
     recipe: &Dory2Recipe,
     gqa: &GqaLayerWeights,
+    rope_inv_freq: &[f32],
     cur: &[f32],
     m_tok: usize,
     start_pos: usize,
     kv_slot: usize,
     kv_view: &mut KvCacheView<'_>,
-    proj: &mut ProjScratch,
-) -> Result<Vec<f32>, K3Error> {
-    let n_embd = recipe.hidden_dim as usize;
+    out_buf: &mut [f32],
+    scratch: &mut Dory2Scratch,
+) -> Result<(), K3Error> {
     let num_heads = recipe.num_heads as usize;
     let num_kv_heads = recipe.num_kv_heads as usize;
     let head_dim = recipe.head_dim as usize;
     let q_dim = num_heads * head_dim;
     let kv_dim = num_kv_heads * head_dim;
 
-    let mut q = vec![0.0_f32; m_tok * q_dim];
-    let mut k = vec![0.0_f32; m_tok * kv_dim];
-    let mut v = vec![0.0_f32; m_tok * kv_dim];
-    project_cached(&gqa.wq, &mut q, cur, m_tok, proj, false)?;
-    project_cached(&gqa.wk, &mut k, cur, m_tok, proj, true)?;
-    project_cached(&gqa.wv, &mut v, cur, m_tok, proj, true)?;
+    ensure_len(&mut scratch.gqa_q, m_tok * q_dim);
+    ensure_len(&mut scratch.gqa_k, m_tok * kv_dim);
+    ensure_len(&mut scratch.gqa_v, m_tok * kv_dim);
+    ensure_len(&mut scratch.attn_heads_out, m_tok * q_dim);
 
-    if let Some(ref qn) = gqa.q_norm {
-        let mut q_normed = vec![0.0_f32; q.len()];
+    let q_raw = &mut scratch.gqa_q[..m_tok * q_dim];
+    let k_raw = &mut scratch.gqa_k[..m_tok * kv_dim];
+    let v_raw = &mut scratch.gqa_v[..m_tok * kv_dim];
+
+    #[cfg(all(feature = "with-kernels", not(miri)))]
+    if m_tok == 1 {
+        project_siblings_m1_dory2(
+            cur,
+            &mut [(q_raw, &gqa.wq), (k_raw, &gqa.wk), (v_raw, &gqa.wv)],
+            &mut scratch.q8k_buf,
+            &mut scratch.q8_0_buf,
+        )?;
+    } else {
+        project_cached(&gqa.wq, q_raw, cur, m_tok, &mut scratch.proj, false)?;
+        project_cached(&gqa.wk, k_raw, cur, m_tok, &mut scratch.proj, true)?;
+        project_cached(&gqa.wv, v_raw, cur, m_tok, &mut scratch.proj, true)?;
+    }
+    #[cfg(any(not(feature = "with-kernels"), miri))]
+    {
+        project_cached(&gqa.wq, q_raw, cur, m_tok, &mut scratch.proj, false)?;
+        project_cached(&gqa.wk, k_raw, cur, m_tok, &mut scratch.proj, true)?;
+        project_cached(&gqa.wv, v_raw, cur, m_tok, &mut scratch.proj, true)?;
+    }
+
+    let q_buf = if let Some(ref qn) = gqa.q_norm {
+        ensure_len(&mut scratch.gqa_q_normed, q_raw.len());
+        let qn_buf = &mut scratch.gqa_q_normed[..q_raw.len()];
         rmsnorm_rows(
-            &mut q_normed,
-            &q,
+            qn_buf,
+            q_raw,
             qn.as_slice(),
             m_tok * num_heads,
             head_dim,
             recipe.rms_norm_eps,
         );
-        q = q_normed;
-    }
-    if let Some(ref kn) = gqa.k_norm {
-        let mut k_normed = vec![0.0_f32; k.len()];
+        qn_buf
+    } else {
+        q_raw
+    };
+    let k_buf = if let Some(ref kn) = gqa.k_norm {
+        ensure_len(&mut scratch.gqa_k_normed, k_raw.len());
+        let kn_buf = &mut scratch.gqa_k_normed[..k_raw.len()];
         rmsnorm_rows(
-            &mut k_normed,
-            &k,
+            kn_buf,
+            k_raw,
             kn.as_slice(),
             m_tok * num_kv_heads,
             head_dim,
             recipe.rms_norm_eps,
         );
-        k = k_normed;
-    }
+        kn_buf
+    } else {
+        k_raw
+    };
 
     for t in 0..m_tok {
-        let pos = start_pos + t;
-        apply_neox_rope(
-            &mut q[t * q_dim..(t + 1) * q_dim],
+        apply_neox_rope_cached(
+            &mut q_buf[t * q_dim..(t + 1) * q_dim],
+            &mut k_buf[t * kv_dim..(t + 1) * kv_dim],
             num_heads,
-            head_dim,
-            pos,
-            recipe.rope_theta,
-        );
-        apply_neox_rope(
-            &mut k[t * kv_dim..(t + 1) * kv_dim],
             num_kv_heads,
             head_dim,
-            pos,
-            recipe.rope_theta,
+            start_pos + t,
+            rope_inv_freq,
         );
     }
 
@@ -3172,8 +3699,10 @@ fn run_gqa_mixer(
         for t in 0..m_tok {
             let dst_off = (start_pos + t) * kv_dim;
             let src_off = t * kv_dim;
-            k_plane_mut[dst_off..dst_off + kv_dim].copy_from_slice(&k[src_off..src_off + kv_dim]);
-            v_plane_mut[dst_off..dst_off + kv_dim].copy_from_slice(&v[src_off..src_off + kv_dim]);
+            k_plane_mut[dst_off..dst_off + kv_dim]
+                .copy_from_slice(&k_buf[src_off..src_off + kv_dim]);
+            v_plane_mut[dst_off..dst_off + kv_dim]
+                .copy_from_slice(&v_raw[src_off..src_off + kv_dim]);
         }
     }
 
@@ -3181,16 +3710,17 @@ fn run_gqa_mixer(
     let attn_scale = 1.0_f32 / (head_dim as f32).sqrt();
     let end_pos = start_pos + m_tok;
     let (k_plane, v_plane) = kv_view.layer_kv(kv_slot)?;
-    let mut attn_heads_out = vec![0.0_f32; m_tok * q_dim];
+    let attn_heads_out = &mut scratch.attn_heads_out[..m_tok * q_dim];
 
     #[cfg(feature = "with-kernels")]
     {
         let prefix_len = end_pos * kv_dim;
         let mask_cfg = AttentionMaskConfig::causal(start_pos, attn_scale);
-        let mut scores_scratch = vec![0.0_f32; num_heads * end_pos];
+        ensure_len(&mut scratch.scores_scratch, num_heads * end_pos);
+        let scores_scratch = &mut scratch.scores_scratch[..num_heads * end_pos];
         gqa_causal_attention_prefill_f32(
-            &mut attn_heads_out,
-            &q,
+            attn_heads_out,
+            q_buf,
             &k_plane[..prefix_len],
             &v_plane[..prefix_len],
             m_tok,
@@ -3199,16 +3729,17 @@ fn run_gqa_mixer(
             head_dim,
             end_pos,
             mask_cfg,
-            &mut scores_scratch,
+            scores_scratch,
         )?;
     }
     #[cfg(not(feature = "with-kernels"))]
     {
         let kv_group = num_heads / num_kv_heads;
-        let mut scores = vec![0.0_f32; end_pos];
+        ensure_len(&mut scratch.scores_scratch, end_pos);
+        let scores = &mut scratch.scores_scratch[..end_pos];
         for t in 0..m_tok {
             let cur_pos = start_pos + t;
-            let q_row = &q[t * q_dim..(t + 1) * q_dim];
+            let q_row = &q_buf[t * q_dim..(t + 1) * q_dim];
             let out_row = &mut attn_heads_out[t * q_dim..(t + 1) * q_dim];
             for h in 0..num_heads {
                 let h_kv = h / kv_group;
@@ -3246,9 +3777,14 @@ fn run_gqa_mixer(
         }
     }
 
-    let mut out = vec![0.0_f32; m_tok * n_embd];
-    project_cached(&gqa.wo, &mut out, &attn_heads_out, m_tok, proj, false)?;
-    Ok(out)
+    project_cached(
+        &gqa.wo,
+        out_buf,
+        attn_heads_out,
+        m_tok,
+        &mut scratch.proj,
+        false,
+    )
 }
 
 fn run_relu2_mlp(
@@ -3256,38 +3792,42 @@ fn run_relu2_mlp(
     mlp: &Relu2MlpWeights,
     cur: &[f32],
     m_tok: usize,
-    proj: &mut ProjScratch,
-) -> Result<Vec<f32>, K3Error> {
-    let n_embd = recipe.hidden_dim as usize;
+    out_buf: &mut [f32],
+    scratch: &mut Dory2Scratch,
+) -> Result<(), K3Error> {
     let n_ff = recipe.ffn_dim as usize;
-    let mut up = vec![0.0_f32; m_tok * n_ff];
-    project_cached(&mlp.up, &mut up, cur, m_tok, proj, false)?;
-    relu2_in_place(&mut up);
-    let mut down = vec![0.0_f32; m_tok * n_embd];
-    project_cached(&mlp.down, &mut down, &up, m_tok, proj, false)?;
-    Ok(down)
+    ensure_len(&mut scratch.mlp_up, m_tok * n_ff);
+    let up = &mut scratch.mlp_up[..m_tok * n_ff];
+    project_cached(&mlp.up, up, cur, m_tok, &mut scratch.proj, false)?;
+    relu2_in_place(up);
+    project_cached(&mlp.down, out_buf, up, m_tok, &mut scratch.proj, false)
 }
 
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "executes one conditioned or unconditioned Dory 2.0 virtual sub-layer"
 )]
 fn run_layer(
     recipe: &Dory2Recipe,
     layer: &Dory2LayerCache,
-    input: &[f32],
+    rope_inv_freq: &[f32],
+    input: &mut [f32],
     m_tok: usize,
     start_pos: usize,
     virtual_idx: u32,
-    condition: Option<&[f32]>,
+    layer_cond: Option<&PrecomputedLayerCond>,
     kv_view: Option<&mut KvCacheView<'_>>,
-    gdp_state: &mut Dory2RecurrentState,
-    proj: &mut ProjScratch,
-) -> Result<Vec<f32>, K3Error> {
+    gdp_state: &mut GdpStateRef<'_>,
+    scratch: &mut Dory2Scratch,
+) -> Result<(), K3Error> {
     let n_embd = recipe.hidden_dim as usize;
-    let mut cur = vec![0.0_f32; m_tok * n_embd];
+    let total = m_tok * n_embd;
+    ensure_len(&mut scratch.normed_in, total);
+    ensure_len(&mut scratch.sub_out, total);
+    let cur = &mut scratch.normed_in[..total];
     rmsnorm_rows(
-        &mut cur,
+        cur,
         input,
         layer.attn_norm.as_slice(),
         m_tok,
@@ -3295,8 +3835,7 @@ fn run_layer(
         recipe.rms_norm_eps,
     );
 
-    let mut gate_opt: Option<Vec<f32>> = None;
-    if let Some(c) = condition {
+    if let Some(cond) = layer_cond {
         let lc = layer
             .loop_cond
             .as_ref()
@@ -3306,44 +3845,50 @@ fn run_layer(
                     "missing loop conditioning weights for virtual layer {virtual_idx}"
                 ),
             })?;
-        let gamma = eval_linear_with_bias(&lc.gamma, c, 1, proj)?;
-        let beta = eval_linear_with_bias(&lc.beta, c, 1, proj)?;
-        let mut gate = eval_linear_with_bias(&lc.gate, c, 1, proj)?;
-        for g in &mut gate {
-            *g += 1.0_f32;
-        }
-        gate_opt = Some(gate);
-
         for t in 0..m_tok {
             let row = &mut cur[t * n_embd..(t + 1) * n_embd];
-            for j in 0..n_embd {
-                row[j] = row[j] * (1.0_f32 + gamma[j]) + beta[j];
+            for ((x, &g), &b) in row.iter_mut().zip(&cond.one_plus_gamma).zip(&cond.beta) {
+                *x = *x * g + b;
             }
         }
 
-        if let (Some(ad_gate_lin), Some(ad_up), Some(ad_down)) =
-            (&lc.adapter_gate, &lc.adapter_up, &lc.adapter_down)
+        if let (Some(ad_gate), Some(ad_up), Some(ad_down)) =
+            (&cond.adapter_gate, &lc.adapter_up, &lc.adapter_down)
         {
             let rank = recipe.loop_adapter_rank as usize;
-            let ad_gate = eval_linear_with_bias(ad_gate_lin, c, 1, proj)?;
-            let mut ad = vec![0.0_f32; m_tok * rank];
-            project_cached(ad_down, &mut ad, &cur, m_tok, proj, false)?;
+            ensure_len(&mut scratch.ad_buf, m_tok * rank);
+            ensure_len(&mut scratch.ad_out, total);
+            let ad = &mut scratch.ad_buf[..m_tok * rank];
+            let ad_out = &mut scratch.ad_out[..total];
+            project_cached(ad_down, ad, cur, m_tok, &mut scratch.proj, false)?;
             for t in 0..m_tok {
                 let row = &mut ad[t * rank..(t + 1) * rank];
-                for (d, &g) in row.iter_mut().zip(&ad_gate) {
+                for (d, &g) in row.iter_mut().zip(ad_gate) {
                     *d *= g;
                 }
             }
-            let mut ad_out = vec![0.0_f32; m_tok * n_embd];
-            project_cached(ad_up, &mut ad_out, &ad, m_tok, proj, false)?;
-            for (dst, &add) in cur.iter_mut().zip(&ad_out) {
+            project_cached(ad_up, ad_out, ad, m_tok, &mut scratch.proj, false)?;
+            for (dst, &add) in cur.iter_mut().zip(&*ad_out) {
                 *dst += add;
             }
         }
     }
 
-    let mut sub_out = match &layer.mixer {
-        Dory2MixerWeights::Mlp(mlp) => run_relu2_mlp(recipe, mlp, &cur, m_tok, proj)?,
+    let sub_out_ptr = scratch.sub_out.as_mut_ptr();
+    let cur_ptr = scratch.normed_in.as_ptr();
+    // SAFETY: `scratch.normed_in` and `scratch.sub_out` are distinct `Vec`s and are not resized
+    // during mixer execution (each mixer resizes only its own dedicated fields).
+    let (cur_ref, sub_out_ref) = unsafe {
+        (
+            core::slice::from_raw_parts(cur_ptr, total),
+            core::slice::from_raw_parts_mut(sub_out_ptr, total),
+        )
+    };
+
+    match &layer.mixer {
+        Dory2MixerWeights::Mlp(mlp) => {
+            run_relu2_mlp(recipe, mlp, cur_ref, m_tok, sub_out_ref, scratch)?;
+        }
         Dory2MixerWeights::Gqa(gqa) => {
             let kv_slot = recipe
                 .virtual_to_attention_kv_slot(virtual_idx)?
@@ -3355,7 +3900,18 @@ fn run_layer(
                 architecture: "dory2".to_owned(),
                 reason: "KV cache view required for Dory 2.0 full-attention ('*') layer".to_owned(),
             })?;
-            run_gqa_mixer(recipe, gqa, &cur, m_tok, start_pos, kv_slot, view, proj)?
+            run_gqa_mixer(
+                recipe,
+                gqa,
+                rope_inv_freq,
+                cur_ref,
+                m_tok,
+                start_pos,
+                kv_slot,
+                view,
+                sub_out_ref,
+                scratch,
+            )?;
         }
         Dory2MixerWeights::Gdp(gdp) => {
             let gdp_slot = recipe
@@ -3365,22 +3921,35 @@ fn run_layer(
                     reason: format!("virtual layer {virtual_idx} missing GDP state slot"),
                 })?;
             let (conv_hist, ssm_state) = gdp_state.slot_pair_mut(gdp_slot)?;
-            run_gdp_mixer(recipe, gdp, &cur, m_tok, conv_hist, ssm_state, proj)?
+            run_gdp_mixer(
+                recipe,
+                gdp,
+                cur_ref,
+                m_tok,
+                conv_hist,
+                ssm_state,
+                sub_out_ref,
+                scratch,
+            )?;
         }
-    };
+    }
 
-    if let Some(gate) = gate_opt {
+    let sub_out = &scratch.sub_out[..total];
+    if let Some(cond) = layer_cond {
+        let gate = &cond.one_plus_gate;
         for t in 0..m_tok {
-            let row = &mut sub_out[t * n_embd..(t + 1) * n_embd];
-            for (d, &g) in row.iter_mut().zip(&gate) {
-                *d *= g;
+            let dst_row = &mut input[t * n_embd..(t + 1) * n_embd];
+            let src_row = &sub_out[t * n_embd..(t + 1) * n_embd];
+            for ((d, &s), &g) in dst_row.iter_mut().zip(src_row).zip(gate) {
+                *d += s * g;
             }
         }
+    } else {
+        for (d, &s) in input.iter_mut().zip(sub_out) {
+            *d += s;
+        }
     }
-    for (d, &r) in sub_out.iter_mut().zip(input) {
-        *d += r;
-    }
-    Ok(sub_out)
+    Ok(())
 }
 
 impl Dory2Recipe {
@@ -3445,6 +4014,7 @@ impl Dory2Recipe {
 
         let cache = get_or_build_dory2_cache(self, weights)?;
         let n_embd = self.hidden_dim as usize;
+        let total = m_tok * n_embd;
         let attn_slots = self.attention_kv_layer_count()?;
         let gdp_slots = self.gdp_state_layer_count()?;
         let conv_elems = self.gdp_conv_elems_per_layer()?;
@@ -3485,174 +4055,196 @@ impl Dory2Recipe {
             conv_elems,
             state_elems,
         };
-        let mut gdp_state = if inline_gdp {
-            let mut st = Dory2RecurrentState::new(gdp_slots, conv_elems, state_elems)?;
-            if start_pos > 0 && gdp_total_len > 0 {
-                let conv_total = gdp_slots * conv_elems;
-                let state_total = gdp_slots * state_elems;
-                st.conv_hist.copy_from_slice(&gdp_tail[..conv_total]);
-                st.ssm_state
-                    .copy_from_slice(&gdp_tail[conv_total..conv_total + state_total]);
+        let mut owned_gdp = if inline_gdp {
+            if start_pos == 0 && gdp_total_len > 0 {
+                gdp_tail[..gdp_total_len].fill(0.0);
             }
-            st
+            None
         } else {
-            take_fallback_gdp_state(fallback_key, start_pos == 0)?
+            Some(take_fallback_gdp_state(fallback_key, start_pos == 0)?)
+        };
+        let mut gdp_state = if let Some(ref mut st) = owned_gdp {
+            GdpStateRef::Owned(st)
+        } else {
+            let conv_total = gdp_slots * conv_elems;
+            let state_total = gdp_slots * state_elems;
+            let (conv, ssm) = gdp_tail[..conv_total + state_total].split_at_mut(conv_total);
+            GdpStateRef::Inline {
+                conv,
+                ssm,
+                conv_elems,
+                state_elems,
+            }
         };
 
+        let mut scratch = Dory2Scratch::default();
+        ensure_len(&mut scratch.input_h, total);
+        ensure_len(&mut scratch.state, total);
+        ensure_len(&mut scratch.loop_input, total);
+        ensure_len(&mut scratch.loop_cur, total);
+        ensure_len(&mut scratch.entry_normed, total);
+        ensure_len(&mut scratch.update_logits, total);
+        ensure_len(&mut scratch.last_normed, n_embd);
+
         let embd_view = weights.tensor(&cache.token_embd_name)?;
-        let mut cur = vec![0.0_f32; m_tok * n_embd];
+        let mut state_vec = std::mem::take(&mut scratch.state);
         for (t, &tok) in tokens.iter().enumerate() {
             quant::dequantize_row_to_f32_scaled(
                 &embd_view,
                 tok as usize,
                 n_embd,
-                &mut cur[t * n_embd..(t + 1) * n_embd],
+                &mut state_vec[t * n_embd..(t + 1) * n_embd],
                 cache.token_embd_nvfp4_scale,
             )?;
         }
 
-        let mut proj = ProjScratch::default();
-        let conditions = compute_loop_conditions(self, &cache, &mut proj)?;
+        let conds = get_or_build_loop_conds(self, &cache, &mut scratch.proj)?;
 
         // Segment 1: input layers (unconditioned).
         let mut il = 0_u32;
         for _ in 0..self.n_input_layers {
             let p = self.virtual_to_physical_layer(il)? as usize;
-            cur = run_layer(
+            run_layer(
                 self,
                 &cache.layers[p],
-                &cur,
+                &cache.rope_inv_freq,
+                &mut state_vec[..total],
                 m_tok,
                 start_pos,
                 il,
                 None,
                 kv_view.as_mut(),
                 &mut gdp_state,
-                &mut proj,
+                &mut scratch,
             )?;
             il += 1;
         }
 
-        // Segment 2: recurrent layers executed n_loops times with conditioning & adaptive delta.
-        let input_h = cur.clone();
-        let mut state = cur;
+        // Segment 2: recurrent layers executed n_loops times with precomputed conditioning & adaptive delta.
+        scratch.input_h[..total].copy_from_slice(&state_vec[..total]);
+        let mut loop_cur_vec = std::mem::take(&mut scratch.loop_cur);
         for k in 0..self.n_loops {
-            let c_k = &conditions[k as usize];
-            let loop_input: Vec<f32> = state.iter().zip(&input_h).map(|(&s, &h)| s + h).collect();
-            let mut loop_cur = loop_input.clone();
+            let step_cond = &conds.steps[k as usize];
+            {
+                let input_h = &scratch.input_h[..total];
+                let loop_input = &mut scratch.loop_input[..total];
+                for ((dst, &s), &h) in loop_input.iter_mut().zip(&state_vec[..total]).zip(input_h) {
+                    *dst = s + h;
+                }
+            }
 
             if k > 0 {
-                let mut normed = vec![0.0_f32; m_tok * n_embd];
                 rmsnorm_rows(
-                    &mut normed,
-                    &loop_cur,
+                    &mut scratch.entry_normed[..total],
+                    &scratch.loop_input[..total],
                     cache.entry_norm.as_slice(),
                     m_tok,
                     n_embd,
                     self.rms_norm_eps,
                 );
-                let entry_gamma = eval_linear_with_bias(&cache.entry_gamma, c_k, 1, &mut proj)?;
-                let entry_beta = eval_linear_with_bias(&cache.entry_beta, c_k, 1, &mut proj)?;
-                let mix_opt = if let Some(ref mix_lin) = cache.input_mix {
-                    Some(eval_linear_with_bias(mix_lin, c_k, 1, &mut proj)?)
-                } else {
-                    None
-                };
+                let eg = &step_cond.entry_one_plus_gamma;
+                let eb = &step_cond.entry_beta;
+                let input_h = &scratch.input_h[..total];
+                let normed = &scratch.entry_normed[..total];
                 for t in 0..m_tok {
                     let off = t * n_embd;
-                    for j in 0..n_embd {
-                        let mut val = normed[off + j] * (1.0_f32 + entry_gamma[j]) + entry_beta[j];
-                        if let Some(ref mix) = mix_opt {
-                            val += input_h[off + j] * mix[j];
+                    if let Some(ref mix) = step_cond.entry_mix {
+                        for j in 0..n_embd {
+                            loop_cur_vec[off + j] =
+                                normed[off + j] * eg[j] + eb[j] + input_h[off + j] * mix[j];
                         }
-                        loop_cur[off + j] = val;
+                    } else {
+                        for j in 0..n_embd {
+                            loop_cur_vec[off + j] = normed[off + j] * eg[j] + eb[j];
+                        }
                     }
                 }
+            } else {
+                loop_cur_vec[..total].copy_from_slice(&scratch.loop_input[..total]);
             }
 
             for _ in 0..self.n_recurrent_layers {
                 let p = self.virtual_to_physical_layer(il)? as usize;
-                loop_cur = run_layer(
+                let l_cond = step_cond.layers[p].as_ref();
+                run_layer(
                     self,
                     &cache.layers[p],
-                    &loop_cur,
+                    &cache.rope_inv_freq,
+                    &mut loop_cur_vec[..total],
                     m_tok,
                     start_pos,
                     il,
-                    Some(c_k),
+                    l_cond,
                     kv_view.as_mut(),
                     &mut gdp_state,
-                    &mut proj,
+                    &mut scratch,
                 )?;
                 il += 1;
             }
 
-            let update_logits =
-                eval_linear_with_bias(&cache.state_update, &loop_input, m_tok, &mut proj)?;
-            let exit_gate_raw = eval_linear_with_bias(&cache.exit_gate, c_k, 1, &mut proj)?;
+            eval_linear_with_bias_into(
+                &cache.state_update,
+                &mut scratch.update_logits[..total],
+                &scratch.loop_input[..total],
+                m_tok,
+                &mut scratch.proj,
+            )?;
             apply_adaptive_delta_state_update(
-                &mut state,
-                &loop_cur,
-                &update_logits,
+                &mut state_vec[..total],
+                &loop_cur_vec[..total],
+                &scratch.update_logits[..total],
                 cache.state_alpha.as_slice(),
-                &exit_gate_raw,
+                &step_cond.exit_gate,
                 k,
             )?;
         }
 
-        // Segment 3: output layers conditioned with c_{n_loops - 1}.
-        let mut out_cur = state;
-        let c_last =
-            conditions
-                .last()
-                .map(Vec::as_slice)
-                .ok_or_else(|| K3Error::CapabilityMismatch {
-                    architecture: "dory2".to_owned(),
-                    reason: "dory2 missing final loop conditioning vector".to_owned(),
-                })?;
+        // Segment 3: output layers conditioned with step_{n_loops - 1}.
+        let last_step = conds
+            .steps
+            .last()
+            .ok_or_else(|| K3Error::CapabilityMismatch {
+                architecture: "dory2".to_owned(),
+                reason: "dory2 missing final loop conditioning vector".to_owned(),
+            })?;
         for _ in 0..self.n_output_layers {
             let p = self.virtual_to_physical_layer(il)? as usize;
-            out_cur = run_layer(
+            let l_cond = last_step.layers[p].as_ref();
+            run_layer(
                 self,
                 &cache.layers[p],
-                &out_cur,
+                &cache.rope_inv_freq,
+                &mut state_vec[..total],
                 m_tok,
                 start_pos,
                 il,
-                Some(c_last),
+                l_cond,
                 kv_view.as_mut(),
                 &mut gdp_state,
-                &mut proj,
+                &mut scratch,
             )?;
             il += 1;
         }
 
-        if inline_gdp {
-            if gdp_total_len > 0 {
-                let conv_total = gdp_slots * conv_elems;
-                let state_total = gdp_slots * state_elems;
-                gdp_tail[..conv_total].copy_from_slice(&gdp_state.conv_hist);
-                gdp_tail[conv_total..conv_total + state_total]
-                    .copy_from_slice(&gdp_state.ssm_state);
-            }
-        } else {
-            restore_fallback_gdp_state(fallback_key, gdp_state);
+        let _ = gdp_state;
+        if let Some(st) = owned_gdp {
+            restore_fallback_gdp_state(fallback_key, st);
         }
 
         if compute_logits {
-            let last_hidden = &out_cur[(m_tok - 1) * n_embd..m_tok * n_embd];
-            let mut last_normed = vec![0.0_f32; n_embd];
+            let last_hidden = &state_vec[(m_tok - 1) * n_embd..total];
             rmsnorm_rows(
-                &mut last_normed,
+                &mut scratch.last_normed[..n_embd],
                 last_hidden,
                 cache.output_norm.as_slice(),
                 1,
                 n_embd,
                 self.rms_norm_eps,
             );
-            cache
-                .lm_head
-                .project_f32(&mut logits_out[..self.vocab_size], &last_normed)?;
+            cache.lm_head.project_f32(
+                &mut logits_out[..self.vocab_size],
+                &scratch.last_normed[..n_embd],
+            )?;
         }
 
         Ok(())
@@ -5341,5 +5933,93 @@ mod tests {
             (QuantType::F32, vec![1], f32::NAN.to_le_bytes().to_vec()),
         );
         assert!(recipe.build_physical_cache(&w_unscaled).is_err());
+    }
+
+    #[test]
+    fn test_dory2_4d_singleton_shapes_and_inline_gdp_reset() {
+        let bytes_2d = vec![0_u8; 8 * 4 * 4];
+        let tv_4d = TensorView::from_bytes(
+            "token_embd.weight",
+            QuantType::F32,
+            &[4, 8, 1, 1],
+            0,
+            &bytes_2d,
+        )
+        .unwrap();
+        assert_eq!(quant::resolve_2d_dims(&tv_4d, 4).unwrap(), (8, 4));
+        quant::validate_2d_dims(&tv_4d, 8, 4).unwrap();
+
+        let bad_bytes = vec![0_u8; 4 * 8 * 2 * 4];
+        let tv_bad = TensorView::from_bytes(
+            "token_embd.weight",
+            QuantType::F32,
+            &[4, 8, 2, 1],
+            0,
+            &bad_bytes,
+        )
+        .unwrap();
+        assert!(quant::resolve_2d_dims(&tv_bad, 4).is_err());
+
+        let conv_bytes = vec![0_u8; 4 * 16 * 4];
+        let conv_4d = TensorView::from_bytes(
+            "blk.0.ssm_conv1d.weight",
+            QuantType::F32,
+            &[4, 16, 1, 1],
+            0,
+            &conv_bytes,
+        )
+        .unwrap();
+        assert_eq!(load_conv1d_weights(&conv_4d, 4, 16).unwrap().len(), 64);
+
+        let conv_bad_bytes = vec![0_u8; 4 * 16 * 2 * 4];
+        let conv_bad = TensorView::from_bytes(
+            "blk.0.ssm_conv1d.weight",
+            QuantType::F32,
+            &[4, 16, 2, 1],
+            0,
+            &conv_bad_bytes,
+        )
+        .unwrap();
+        assert!(load_conv1d_weights(&conv_bad, 4, 16).is_err());
+
+        // Verify start_pos == 0 resets inline GDP tail instead of leaking prior state.
+        let recipe = compact_recipe("M*-", 1, 1, 1, 2);
+        let w = OwnedDory2Weights::build_for_recipe(&recipe, false, false);
+        let cache = recipe.build_physical_cache(&w).unwrap();
+        let cached = recipe.with_physical_cache(cache);
+        let n_ctx = 4;
+        let kv_req = cached
+            .kv_geometry(n_ctx)
+            .unwrap()
+            .required_f32_len()
+            .unwrap();
+        let state_len = cached.total_state_f32_len(n_ctx).unwrap();
+
+        let mut logits_clean = vec![0.0_f32; cached.vocab_size];
+        let mut state_clean = vec![0.0_f32; state_len];
+        let mut ctx_clean =
+            ExecutionContext::new(&[1], n_ctx, &mut logits_clean, &mut state_clean).unwrap();
+        cached.prefill_step(&mut ctx_clean, &w).unwrap();
+
+        let mut logits_dirty = vec![0.0_f32; cached.vocab_size];
+        let mut state_dirty = vec![0.0_f32; state_len];
+        state_dirty[kv_req..].fill(99.0_f32);
+        let mut ctx_dirty =
+            ExecutionContext::new(&[1], n_ctx, &mut logits_dirty, &mut state_dirty).unwrap();
+        cached.prefill_step(&mut ctx_dirty, &w).unwrap();
+
+        // Under Miri, transcendental ops introduce ~1e-7 deterministic jitter per call.
+        for (a, b) in logits_clean.iter().zip(&logits_dirty) {
+            assert!(
+                (a - b).abs() < 1.0e-4,
+                "inline GDP reset leaked prior state: {a} vs {b}"
+            );
+        }
+        for (a, b) in state_clean.iter().zip(&state_dirty) {
+            assert!(
+                (a - b).abs() < 1.0e-4,
+                "inline GDP state mismatch after reset: {a} vs {b}"
+            );
+        }
     }
 }

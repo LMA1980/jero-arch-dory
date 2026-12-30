@@ -15,7 +15,7 @@
 
 ______________________________________________________________________
 
-NVIDIA Nemotron-Labs Dory1.0 looped latent-recurrent normalized-GPT (`nGPT`) architecture recipe (`dory`) for the SpacemiT K3 platform, supporting 3-segment looped execution (`n_input_layers`, `n_recurrent_layers` × `n_loops`, `n_output_layers`), interleaved sliding-window (`S`) / full (`*`) attention and MLP (`-`) sub-layers, and `per_loop` / `last_loop` KV cache modes.
+NVIDIA Nemotron-Labs Dory1.0 (`dory`) and Dory2.0 (`dory2`) looped latent-recurrent architecture recipes for the SpacemiT K3 platform, supporting 3-segment looped execution (`n_input_layers`, `n_recurrent_layers` × `n_loops`, `n_output_layers`), interleaved sliding-window (`S`), Gated `DeltaProduct` (`M`), full (`*`) attention, and MLP (`-`) sub-layers, GGUF 4D trailing-singleton tensor admission, cached loop conditioning, and `per_loop` / `last_loop` KV cache modes.
 
 ## Ecosystem & Documentation
 
