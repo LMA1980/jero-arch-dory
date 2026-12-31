@@ -316,7 +316,7 @@ pub(crate) fn resolve_2d_dims(
     expected_cols: usize,
 ) -> Result<(usize, usize), K3Error> {
     let shape = tensor.shape();
-    if shape.len() != 2 {
+    if shape.len() < 2 || shape[2..].iter().any(|&d| d != 1) {
         return Err(K3Error::TensorBoundsError {
             tensor_name: tensor.name().to_owned(),
             offset: tensor.offset(),

@@ -2882,7 +2882,7 @@ fn project_and_norm_attention_qkv(
                 .gate
                 .copy_from_slice(&buf[q_dim + 2 * kv_dim..total_rows]);
         } else if let Some(fused) = fused_qkg {
-            #[cfg(all(target_os = "macos", target_arch = "aarch64", not(miri)))]
+            #[cfg(not(miri))]
             let (grouped_ok, v_done) = {
                 let raw_mat = fused.as_raw_matrix();
                 let quant = raw_mat.quant;
@@ -2938,7 +2938,7 @@ fn project_and_norm_attention_qkv(
                     (false, false)
                 }
             };
-            #[cfg(not(all(target_os = "macos", target_arch = "aarch64", not(miri))))]
+            #[cfg(miri)]
             let (grouped_ok, v_done) = (false, false);
             if !grouped_ok {
                 let total_rows = 2 * q_dim + kv_dim;
@@ -3764,11 +3764,12 @@ fn apply_qk_head_norm_and_sqk(
     sqrt_head_dim: f32,
     init_std: f32,
 ) {
+    let inv_init_std = 1.0_f32 / init_std;
     for h in 0..num_heads {
         let slice = &mut q_row[h * head_dim..(h + 1) * head_dim];
         l2_normalize_in_place(slice, DORY_L2_EPS);
         for (i, val) in slice.iter_mut().enumerate() {
-            let s = qk_scale[h * head_dim + i] * sqrt_head_dim / init_std;
+            let s = qk_scale[h * head_dim + i] * sqrt_head_dim * inv_init_std;
             *val *= s * s;
         }
     }
@@ -4103,7 +4104,7 @@ fn run_dory_mlp_in_scope(
     #[cfg(feature = "with-kernels")]
     {
         if let Some(fused) = fused_gate_up {
-            #[cfg(all(target_os = "macos", target_arch = "aarch64", not(miri)))]
+            #[cfg(not(miri))]
             let grouped_ok = {
                 let raw_mat = fused.as_raw_matrix();
                 let quant = raw_mat.quant;
@@ -4128,7 +4129,7 @@ fn run_dory_mlp_in_scope(
                     false
                 }
             };
-            #[cfg(not(all(target_os = "macos", target_arch = "aarch64", not(miri))))]
+            #[cfg(miri)]
             let grouped_ok = false;
             if !grouped_ok {
                 let total_rows = 2 * ffn_dim;
@@ -5037,12 +5038,12 @@ fn populate_dory_logits_with_scratch(
                 ),
             });
         }
-        let extra = recipe.logit_scale.unwrap_or(1.0);
+        let scale_factor = recipe.logit_scale.unwrap_or(1.0) / init_std;
         for (slot, &s) in logits[..proj_len]
             .iter_mut()
             .zip(scale_slice[..proj_len].iter())
         {
-            *slot *= (s / init_std) * extra;
+            *slot *= s * scale_factor;
         }
     } else {
         #[expect(
